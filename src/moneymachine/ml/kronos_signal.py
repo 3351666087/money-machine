@@ -118,7 +118,11 @@ def predict_day(insts: list[str], t: int, *, model: str = "NeoQuasar/Kronos-smal
 
 def compute(universe: pd.DataFrame, days: pd.Index, *, model: str = "NeoQuasar/Kronos-small", context: int = 256,
             pred_len: int = 1, sample_count: int = 5, bar: str = "1D", allow_contaminated: bool = False,
-            exam: bool = False, root: Path = D.ROOT, tag: str = "small") -> pd.DataFrame:
+            exam: bool = False, root: Path = D.ROOT, tag: str = "small", seed: int | None = None,
+            device: str | None = None) -> pd.DataFrame:
+    """``seed``: one fixed draw (the Gate B exam). The random stream is seeded once and the
+    days are processed in order from an empty cache, so the same seed on the same device
+    gives the same signal; a seeded run refuses to continue a partial cache."""
     days = pd.Index(sorted(days))
     if not allow_contaminated and days.min() < CLEAN_FROM:
         raise ValueError("Kronos outputs before 2024-07-01 overlap its pre-training data")
@@ -126,6 +130,16 @@ def compute(universe: pd.DataFrame, days: pd.Index, *, model: str = "NeoQuasar/K
         guard_dev(days, label_horizon_days=1)
     OUT.mkdir(parents=True, exist_ok=True)
     cache = OUT / f"signal_{tag}_{bar}_c{context}_p{pred_len}_s{sample_count}.parquet"
+    if seed is not None:
+        if cache.exists():
+            raise ValueError(f"seeded Kronos run needs an empty cache, found {cache}")
+        import random
+
+        import torch
+
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
     done = pd.read_parquet(cache) if cache.exists() else pd.DataFrame(columns=["t", "inst", "pred"])
     have = set(zip(done["t"].astype("int64"), done["inst"]))
     insts = [c for c in universe.columns if universe[c].any()]
@@ -140,7 +154,7 @@ def compute(universe: pd.DataFrame, days: pd.Index, *, model: str = "NeoQuasar/K
         inputs = _day_inputs(bars, members, int(t), context, pred_len, step)
         if inputs[0]:
             if pred is None:
-                pred = load_predictor(model)
+                pred = load_predictor(model, device=device)
             rows += [(int(t), c, v) for c, v in _predict(pred, inputs, pred_len, sample_count)]
         if rows and (k % 20 == 0 or k == len(days) - 1):
             done = pd.concat([done, pd.DataFrame(rows, columns=["t", "inst", "pred"])], ignore_index=True)

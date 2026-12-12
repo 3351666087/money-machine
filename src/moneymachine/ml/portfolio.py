@@ -215,6 +215,8 @@ def run_quantile(panel: Panel, signal: pd.DataFrame, costs: CostModel, *, frac: 
     adv = np.nan_to_num(panel.adv.reindex(index=days, columns=insts).to_numpy(), nan=1e6)
     r_fwd = np.nan_to_num(np.expm1(panel.fwd_lr[1].reindex(index=days, columns=insts).to_numpy()))
     fund = np.nan_to_num(panel.fund_daily.reindex(index=days, columns=insts).to_numpy())
+    ef = (np.nan_to_num(panel.feats["fund3"].reindex(index=days, columns=insts).to_numpy() / 3)
+          if funding_aware else None)
     w_prev = np.zeros(n)
     rows, W = [], np.zeros((len(days), n))
     pnl_inst = np.zeros(n)
@@ -270,7 +272,8 @@ class Lots:
 
 def run_concentrated(panel: Panel, signal: pd.DataFrame, cfg: PortfolioConfig, costs: CostModel,
                      start: int | None = None, end: int | None = None, *, n: int, buffer: int | None = None,
-                     nav: float = 1000.0, lots: Lots | None = None, executor=None) -> BacktestResult:
+                     nav: float = 1000.0, lots: Lots | None = None, executor=None,
+                     funding_aware: bool = False, beta_shrink: float = 0.0, long_only: bool = False) -> BacktestResult:
     """Small-account construction (v3 trial B1): hold the ``n`` strongest longs and shorts.
 
     - enter only from the top / bottom ``n`` of the day's universe; exit once a coin drops
@@ -281,7 +284,14 @@ def run_concentrated(panel: Panel, signal: pd.DataFrame, cfg: PortfolioConfig, c
     - BTC is the hedge, not a candidate: its position offsets the legs' beta exposure each
       day, rounded to its lot
     - equity compounds from ``nav``; costs use the same model as ``run`` with impact at the
-      current equity. ``cfg`` is unused (kept for the ``evaluate`` runner signature).
+      current equity. ``cfg`` is unused (kept for the ``evaluate`` runner signature) unless
+      ``funding_aware``.
+    - ``funding_aware`` (trial F2, 2026-12-12): rank by expected daily return net of funding,
+      α − f, with α = cfg.ic · σ_daily · z(signal) (the optimizer's Grinold alpha) and f = the
+      last 3 days' mean daily funding (what a long pays; a short receives it) — the same
+      expected-funding term as the optimizer's ``funding_in_alpha`` (trial A2)
+    - ``beta_shrink`` s: the hedge uses (1 − s)·β + s·mean(β over the day's candidates)
+    - ``long_only`` (trial L1, 2026-12-12): only the long leg; BTC hedges its beta
     """
     days = panel.days
     if start is not None:
@@ -301,6 +311,8 @@ def run_concentrated(panel: Panel, signal: pd.DataFrame, cfg: PortfolioConfig, c
     adv = np.nan_to_num(panel.adv.reindex(index=days, columns=insts).to_numpy(), nan=1e6)
     r_fwd = np.nan_to_num(np.expm1(panel.fwd_lr[1].reindex(index=days, columns=insts).to_numpy()))
     fund = np.nan_to_num(panel.fund_daily.reindex(index=days, columns=insts).to_numpy())
+    ef = (np.nan_to_num(panel.feats["fund3"].reindex(index=days, columns=insts).to_numpy() / 3)
+          if funding_aware else None)
 
     q = np.zeros(N)                    # signed coins held
     equity = nav
@@ -317,7 +329,11 @@ def run_concentrated(panel: Panel, signal: pd.DataFrame, cfg: PortfolioConfig, c
         if equity <= 0:
             target[:] = 0.0
         elif len(idx) >= 2 * n:
-            order = idx[np.argsort(-sig[k][idx], kind="stable")]  # strongest long first
+            score = sig[k]
+            if funding_aware:
+                score = np.full(N, np.nan)
+                score[idx] = cfg.ic * vold[k][idx] * _zscore(sig[k][idx]) - ef[k][idx]
+            order = idx[np.argsort(-score[idx], kind="stable")]  # strongest long first
             rank = np.full(N, N)
             rank[order] = np.arange(len(order))
             rank_short = np.where(rank < N, len(order) - 1 - rank, N)
@@ -327,7 +343,7 @@ def run_concentrated(panel: Panel, signal: pd.DataFrame, cfg: PortfolioConfig, c
                 if not ok[i] or (q[i] > 0 and rank[i] >= buffer) or (q[i] < 0 and rank_short[i] >= buffer):
                     target[i] = 0.0
             per = 0.5 * equity / n
-            for side, ordered in ((1.0, order), (-1.0, order[::-1])):
+            for side, ordered in ((1.0, order),) if long_only else ((1.0, order), (-1.0, order[::-1])):
                 held = int(sum(1 for i in np.nonzero(target * side > 0)[0] if i != btc))
                 for i in ordered[:n]:
                     if held >= n:
@@ -342,6 +358,8 @@ def run_concentrated(panel: Panel, signal: pd.DataFrame, cfg: PortfolioConfig, c
                     held += 1
         legs = np.arange(N) != btc
         bb = np.nan_to_num(beta[k], nan=1.0)
+        if beta_shrink and ok.any():
+            bb = (1 - beta_shrink) * bb + beta_shrink * float(np.nanmean(beta[k][ok]))
         expo = float(np.nansum((target * np.nan_to_num(p) * bb)[legs]))
         target[btc] = lots.round(btc, -expo / p[btc]) if priced[btc] and equity > 0 else 0.0
 

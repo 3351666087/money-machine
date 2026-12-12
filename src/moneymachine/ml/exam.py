@@ -269,7 +269,12 @@ def reference(n_placebo: int | None = None, n_redraw: int | None = None, dry: bo
     tag = f"{'dryrun' if dry else 'exam'}_s{SEED}"
     panel = load_panel()
     _, _, prod = signals(panel, start, end, tag)
-    pl = placebo_distribution(start, end, prod.index, list(PLACEBO_SEEDS)[:n_placebo])
+    pl_file = OUT / ("dryrun_placebo.parquet" if dry else "placebo.parquet")
+    if pl_file.exists():
+        pl = pd.read_parquet(pl_file)
+    else:
+        pl = placebo_distribution(start, end, prod.index, list(PLACEBO_SEEDS)[:n_placebo])
+        pl.to_parquet(pl_file, index=False)
     out = {"placebo": {}, "redraws": None}
     for a in DEV_SHARPE:
         s = res["arms"][a]["sharpe"]

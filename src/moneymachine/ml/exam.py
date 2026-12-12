@@ -238,8 +238,12 @@ def placebo_distribution(start: int, end: int, index: pd.MultiIndex, seeds=PLACE
                          workers: int = 4) -> pd.DataFrame:
     from concurrent.futures import ProcessPoolExecutor
 
-    with ProcessPoolExecutor(workers, initializer=_placebo_init, initargs=(start, end, index)) as ex:
-        return pd.DataFrame(list(ex.map(_placebo_one, seeds)))
+    try:
+        with ProcessPoolExecutor(workers, initializer=_placebo_init, initargs=(start, end, index)) as ex:
+            return pd.DataFrame(list(ex.map(_placebo_one, seeds)))
+    except PermissionError:             # sandboxes without POSIX semaphores: one process
+        _placebo_init(start, end, index)
+        return pd.DataFrame([_placebo_one(s) for s in seeds])
 
 
 def kronos_redraws(start: int, end: int, prefix: str, exam_mode: bool, seeds=REDRAW_SEEDS,

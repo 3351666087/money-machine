@@ -167,8 +167,16 @@ def gonogo(summary: pd.DataFrame, benchmark: str, crit: GoNoGo, mode: str,
             checks["beats_placebo"] = bool(beats) and all(beats)
         checks["max_dd"] = bool(r["max_dd"] <= crit.max_drawdown)
         row = {"strategy": r["strategy"], **checks, "PASS": all(checks.values())}
+        if r.get("control") == "none":   # e.g. the trend account: its forward test checks execution only
+            row["PASS"] = "不判（只看执行）"
         if not crit.beat_benchmark and not math.isnan(bench_net):
-            row["vs_benchmark(参考)"] = "领先" if r["net_after_llm"] > bench_net else "落后"
+            # returns over the window both ran, not USDT: accounts start with different capital
+            if daily is not None and r["strategy"] in daily and benchmark in daily:
+                common = max(daily[r["strategy"]].first_valid_index(), daily[benchmark].first_valid_index())
+                ahead = window_return(daily, r["strategy"], common) > window_return(daily, benchmark, common)
+            else:
+                ahead = r["total_return"] > float(bench["total_return"].iloc[0])
+            row["vs_benchmark(参考)"] = "领先" if ahead else "落后"
         out.append(row)
     return pd.DataFrame(out)
 

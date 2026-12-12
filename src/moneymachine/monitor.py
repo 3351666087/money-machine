@@ -1,5 +1,11 @@
 """Server watchdog: run every few minutes (systemd timer); push alerts + a daily summary.
 
+What gets sent (quiet by design: one report a day, push only what needs action now):
+  - a crit problem pushes once, when it first appears; at most MAX_PUSH_PER_DAY pushes a UTC day,
+    the rest wait for the daily report
+  - warnings, recoveries and over-the-cap problems go into the next daily report, never on their own
+  - a problem that stays open is not re-sent; the daily report lists it under "still unresolved"
+
 Checks (each yields an alert key, so the same problem is not re-sent every run):
   - systemd services active
   - market data fresh (last processed 1m bar per symbol)
@@ -35,7 +41,8 @@ import httpx
 
 log = logging.getLogger(__name__)
 DAY = 86_400_000
-RESEND_AFTER_S = 6 * 3600
+MAX_PUSH_PER_DAY = 3        # immediate alerts a UTC day; anything beyond waits for the daily report
+DIGEST_MAX = 200            # lines kept for the next report if delivery keeps failing
 EVENT_LOOKBACK_MS = 10 * 60_000
 NAMES = {"ML_v2": "机器学习策略", "S0_hold_btc": "买入持有BTC", "P0_placebo": "随机对照组",
          "A1a_smoothed": "探索组·信号平滑", "P2_placebo_smoothed": "随机对照·平滑",
@@ -130,8 +137,8 @@ def check(db_path: Path, *, now_ms: int, since_ms: int,
                 alerts.append(Alert(f"decision:{s}", "crit", f"{NAMES.get(s, s)} 今天的决策没有执行"))
     for ts, s, kind, msg in db.execute(
             "SELECT ts, strategy, kind, message FROM events WHERE run_id=? AND ts>? AND (level='error' OR kind "
-            "IN ('liquidation','risk_halt','ml_skip')) ORDER BY ts", (run_id, since_ms)):
-        lvl = "crit" if kind in ("liquidation", "strategy_error", "handler_error") else "warn"
+            "IN ('liquidation','risk_halt','ml_skip','missed_decision','decision_dropped')) ORDER BY ts", (run_id, since_ms)):
+        lvl = "crit" if kind in ("liquidation", "strategy_error", "handler_error", "task_died") else "warn"
         # key on the message, not ts: a recurring error (e.g. polling a delisted instrument every few
         # minutes) is one problem — alert once, remind every 6h — not a fresh alert on every run.
         # Distinct events (different messages) still alert individually.
@@ -272,34 +279,64 @@ def run_once(db_path: Path, state_path: Path, *, collect_dir: Path | None = None
         alerts.append(Alert("candidates:delisted", "crit", f"候选币已下架：{', '.join(state['delisted'][:8])}。"
                             "模拟盘下次重启会启动失败，重启前要先处理"))
     current = {a.key: a for a in alerts}
-    fresh = [a for a in current.values() if a.key not in state["open"] or now_ms / 1000 - state["open"][a.key] > RESEND_AFTER_S]
-    # the decision check only starts at 00:30: before that a missed decision is not "recovered", just old
-    recovered = [k for k in state["open"] if k not in current and not k.startswith("event:")
-                 and not (k.startswith("decision:") and now_ms % DAY <= 30 * 60_000)]
-    alerts_ok = recovery_ok = True          # [] from the sender = delivery failed: retry on the next run
-    if fresh:
-        crit = any(a.level == "crit" for a in fresh)
-        alerts_ok = sender("【刷钱机告警】" if crit else "【刷钱机提醒】",
-                           "\n".join(f"- {a.message}" for a in fresh)) != []
-    if recovered:
-        recovery_ok = sender("【刷钱机恢复】", "\n".join(f"- 已恢复：{k}" for k in recovered)) != []
-    open_ = {k: v for k, v in state["open"].items()
-             if k in current or (k in recovered and not recovery_ok)
-             or (k.startswith("decision:") and now_ms % DAY <= 30 * 60_000)}
-    if alerts_ok:
-        open_.update({a.key: now_ms / 1000 for a in fresh})
     day = time.strftime("%Y-%m-%d", time.gmtime(now_ms / 1000))
+    stamp = time.strftime("%m-%d %H:%M", time.gmtime(now_ms / 1000))
+    pushed = state.get("pushed") if (state.get("pushed") or {}).get("day") == day else {"day": day, "n": 0}
+    msgs = state.get("msgs", {})
+    digest = list(state.get("digest", []))
+    # an open problem is never re-sent: it shows up in the daily report until it clears
+    fresh = [a for a in current.values() if a.key not in state["open"]]
+    # the decision check only starts at 00:30: before that a missed decision is not "recovered", just old
+    keep_decision = now_ms % DAY <= 30 * 60_000
+    recovered = [k for k in state["open"] if k not in current and not k.startswith("event:")
+                 and not (k.startswith("decision:") and keep_decision)]
+    # the cap counts e-mails, not problems: everything new and urgent in one run goes in one e-mail
+    push = [a for a in fresh if a.level == "crit"] if pushed["n"] < MAX_PUSH_PER_DAY else []
+    push_ok = True                          # [] from the sender = delivery failed: retry on the next run
+    if push:
+        text = "\n".join(f"- {a.message}" for a in push)
+        if pushed["n"] + 1 == MAX_PUSH_PER_DAY:
+            text += f"\n（今天第 {MAX_PUSH_PER_DAY} 封即时告警，已到上限：今天之后的新告警放进明天的日报）"
+        push_ok = sender("【刷钱机告警】", text) != []
+        pushed["n"] += push_ok
+    open_ = {k: v for k, v in state["open"].items() if k in current or (k.startswith("decision:") and keep_decision)}
+    for a in fresh:
+        if a in push and not push_ok:
+            continue                        # not marked: sent again on the next run
+        open_[a.key] = now_ms / 1000
+        msgs[a.key] = a.message
+        if a not in push:
+            digest.append(f"{stamp} {'告警' if a.level == 'crit' else '提醒'}：{a.message}")
+    digest += [f"{stamp} 已恢复：{msgs.get(k, k)}" for k in recovered]
+    digest = digest[-DIGEST_MAX:]
+    msgs = {k: v for k, v in msgs.items() if k in open_}
     if now_ms % DAY > summary_after_min * 60_000 and state.get("summary_day") != day:
         try:
-            if sender("【刷钱机日报】", daily_summary(db_path)) != []:
+            if sender("【刷钱机日报】", daily_summary(db_path) + _report_tail(digest, open_, msgs)) != []:
                 state["summary_day"] = day
+                digest = []
         except Exception as e:  # noqa: BLE001
             log.warning("daily summary failed: %s", e)
-    state.update(open=open_, last_run=now_ms if alerts_ok else state.get("last_run", now_ms))
+    state.update(open=open_, msgs=msgs, digest=digest, pushed=pushed,
+                 last_run=now_ms if push_ok else state.get("last_run", now_ms))
     tmp = state_path.with_name(state_path.name + ".tmp")
     tmp.write_text(json.dumps(state))
     os.replace(tmp, state_path)
     return {"alerts": len(alerts), "sent": len(fresh), "recovered": len(recovered)}
+
+
+def _report_tail(digest: list[str], open_: dict, msgs: dict, show: int = 40) -> str:
+    """The daily report's alert part: what happened since the last report, and what is still wrong."""
+    lines = []
+    if digest:
+        lines += ["", f"自上次日报以来的告警、提醒和恢复（{len(digest)} 条）："]
+        if len(digest) > show:
+            lines.append(f"- （较早的 {len(digest) - show} 条省略）")
+        lines += [f"- {x}" for x in digest[-show:]]
+    unresolved = sorted({msgs.get(k, k) for k in open_})
+    if unresolved:
+        lines += ["", "仍未解决："] + [f"- {m}" for m in unresolved]
+    return "\n".join(lines)
 
 
 def _load_state(path: Path, now_ms: int) -> dict:

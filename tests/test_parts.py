@@ -253,10 +253,47 @@ def test_monitor_alerts_dedup_and_recovery(tmp_path):
              sender=lambda title, text: sent.append((title, text)))
     assert all("告警" not in t and "提醒" not in t for t, _ in sent[n_first:])  # no repeats within 6h
     probe["state"] = lambda s: "active"
+    n_before = len(sent)
     run_once(tmp_path / "v2.sqlite", tmp_path / "m.json", now_ms=now + 600_000, probe=probe,
              sender=lambda title, text: sent.append((title, text)))
-    assert any("恢复" in t and "svc:money-machine-collect" in x for t, x in sent)
-    assert _json.loads((tmp_path / "m.json").read_text())["summary_day"]
+    assert len(sent) == n_before                          # a recovery is not an e-mail of its own...
+    state = _json.loads((tmp_path / "m.json").read_text())
+    assert any("已恢复：服务 money-machine-collect" in x for x in state["digest"])   # ...it waits for the report
+    assert state["summary_day"]
+
+
+def test_monitor_is_quiet_one_push_per_problem_capped_rest_in_daily_report(tmp_path):
+    import json as _json
+    import time as _time
+
+    from moneymachine.monitor import DAY, MAX_PUSH_PER_DAY, run_once
+
+    lg, probe = _monitor_env(tmp_path)
+    now = 1_793_000_000_000 - 1_793_000_000_000 % DAY + 2 * 3_600_000    # 02:00 UTC
+    st = tmp_path / "m.json"                           # today's report already went out
+    st.write_text(_json.dumps({"open": {}, "last_run": now - 600_000,
+                               "summary_day": _time.strftime("%Y-%m-%d", _time.gmtime(now / 1000))}))
+    got = []
+    kw = dict(probe=probe, sender=lambda t, x: got.append((t, x)) or ["email"])
+    for i in range(MAX_PUSH_PER_DAY + 2):              # distinct crit problems, one per run
+        lg.event(now + i * 300_000 - 60_000, "error", "T1b_trend", "strategy_error", f"boom {i}")
+        lg.commit()
+        run_once(tmp_path / "v2.sqlite", st, now_ms=now + i * 300_000, **kw)
+    assert [t for t, _ in got] == ["【刷钱机告警】"] * MAX_PUSH_PER_DAY        # capped
+    lg.event(now + 9 * 3_600_000, "warn", None, "ml_skip", "skipped once")       # warnings: report only
+    lg.commit()
+    probe["disk_free"] = lambda p: 2**30                                          # a lasting warning
+    run_once(tmp_path / "v2.sqlite", st, now_ms=now + 9 * 3_600_000 + 60_000, **kw)
+    run_once(tmp_path / "v2.sqlite", st, now_ms=now + 16 * 3_600_000, **kw)      # 6h+ later: no reminder
+    assert len(got) == MAX_PUSH_PER_DAY
+    got.clear()
+    run_once(tmp_path / "v2.sqlite", st, now_ms=now + DAY, **kw)                 # next day's report
+    (title, text), = got
+    assert title == "【刷钱机日报】"
+    assert f"boom {MAX_PUSH_PER_DAY}" in text and "skipped once" in text      # over the cap + warning
+    assert "仍未解决：\n- 磁盘只剩" in text
+    assert _json.loads(st.read_text())["digest"] == []
+    lg.close()
 
 
 def test_monitor_send_detects_rejected_pushplus(monkeypatch):
@@ -680,3 +717,42 @@ def test_execlab_restart_keeps_what_an_open_row_saw(tmp_path, monkeypatch):
     again = ExecLab(*args)
     assert again.open[i]["filled"] == o["placed"] + 1 and again.open[i]["mid30"] == 50.0
     assert ("through" not in again.open[i]) and again.db.execute("SELECT filled_ts FROM shadow WHERE id=?", (i,)).fetchone()[0]
+
+
+def test_gonogo_benchmark_column_compares_returns_and_trend_arm_is_not_judged(tmp_path):
+    from moneymachine.config import GoNoGo
+    from moneymachine.ledger import Ledger
+    from moneymachine.report import compute, gonogo
+
+    D = 86_400_000
+    days = [1_760_000_000_000 + i * D for i in range(70)]
+    lg = Ledger(tmp_path / "b.sqlite", "r1")
+    lg.start_run("t", "paper", """
+[[strategy]]
+id = "SMALL"
+kind = "ml_concentrated"
+params = { control = "P1" }
+[[strategy]]
+id = "P1"
+kind = "ml_placebo_concentrated"
+[[strategy]]
+id = "TREND"
+kind = "trend_tsmom"
+params = { control = "none" }
+[[strategy]]
+id = "BTC"
+kind = "buy_and_hold"
+""")
+    for s, start, gain in (("SMALL", 1_000, 0.01), ("P1", 1_000, -0.04), ("TREND", 1_000, 0.0), ("BTC", 1e5, -0.4)):
+        for i, t in enumerate(days):
+            v = start * (1 + gain * i / 69)
+            lg.equity(s, t, v, v, 0.0, 0.0)
+    for i in range(150):
+        lg.fill("SMALL", i, SYM, "buy", "rebalance", 1.0, 100.0, 0.0001, "taker", 0.0, i)
+    lg.close()
+    summary, daily, _ = compute(tmp_path / "b.sqlite", "r1")
+    g = gonogo(summary, "BTC", GoNoGo(beat_benchmark=False, require_positive_net=True), "paper", daily)
+    g = g.set_index("strategy")
+    # +1% on 1,000 USDT is ahead of -40% on 100,000 USDT, although 1,010 < 60,000
+    assert g.loc["SMALL", "vs_benchmark(参考)"] == "领先" and g.loc["SMALL", "PASS"] is True
+    assert g.loc["TREND", "PASS"] == "不判（只看执行）"

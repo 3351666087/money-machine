@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 
 class Engine:
     def __init__(self, cfg: Config, instruments: dict[str, Instrument], funding: FundingBook, ledger,
-                 *, matching_tf: str, llm=None):
+                 *, matching_tf: str, llm=None, delisted=()):
         self.cfg = cfg
         self.ledger = ledger
         self.strat_ms = tf_ms(cfg.strategy_tf)
@@ -35,7 +35,8 @@ class Engine:
         self.strategies: list[Strategy] = [build_strategy(sc, cfg.seed) for sc in cfg.enabled_strategies]
         if not self.strategies:
             raise ValueError("no enabled strategies in config")
-        self.symbols = sorted(set(cfg.symbols) | {s for st in self.strategies for s in st.symbols})
+        self.delisted: set[str] = set(delisted)  # live: symbols the exchange no longer lists
+        self.symbols = sorted((set(cfg.symbols) | {s for st in self.strategies for s in st.symbols}) - self.delisted)
         missing = [s for s in self.symbols if s not in instruments]
         if missing:
             raise ValueError(f"instrument specs missing for {missing} — run: mm data sync")
@@ -55,6 +56,7 @@ class Engine:
         self.trading_from = 0
         self.last_equity_ts = 0
         self._closed: dict[int, set[str]] = {}  # decision time -> symbols whose strategy bar closed
+        self._released_upto = 0  # latest portfolio decision time already released (live dedup)
         too_long = [st.id for st in self.strategies if st.warmup() > cfg.warmup_bars]
         if too_long:
             raise ValueError(f"[run].warmup_bars={cfg.warmup_bars} is shorter than warmup needed by {too_long}")
@@ -139,11 +141,15 @@ class Engine:
         releases every decision seen so far."""
         jobs = []
         for d in sorted(self._closed):
+            if now_wall is not None and d <= self._released_upto:
+                del self._closed[d]  # a late symbol closed a decision already released (by grace)
+                continue
             done = self._closed[d]
             ready = now_wall is None or done >= set(self.symbols) or now_wall - d >= grace_ms
             if not ready:
                 continue
             del self._closed[d]
+            self._released_upto = max(self._released_upto, d)
             if d <= self.trading_from:
                 continue
             for st in self.strategies:
@@ -174,6 +180,19 @@ class Engine:
         if targets is not None:
             self.risk.rebalance(st.id, targets, now=now, active_from=active_from)
 
+    def mark_delisted(self, symbol: str, now: int, why: str) -> None:
+        """Live only: the exchange no longer lists ``symbol``. Stop waiting for its bars (portfolio
+        decisions no longer need it), settle every position in it at the last known mark as the
+        exchange settles a delisted perpetual, and drop its spec so no target or order can use it."""
+        self.delisted.add(symbol)
+        self.symbols = [s for s in self.symbols if s != symbol]
+        mark, last = self.broker.marks.get(symbol), self.broker.last_bar_ts.pop(symbol, None)
+        settled = self.broker.settle(symbol, now, "delisted")
+        self.instruments.pop(symbol, None)
+        self.ledger.event(now, "error" if settled else "warn", None, "delisted",
+                          f"{symbol} delisted ({why}); positions settled at last mark {mark}: {settled or 'none'}",
+                          {"symbol": symbol, "mark": mark, "last_bar_ts": last, "settled": settled})
+
     def record_equity(self, ts: int) -> None:
         if ts <= self.last_equity_ts:
             return
@@ -192,6 +211,7 @@ class Engine:
             "strategies": {st.id: st.get_state() for st in self.strategies},
             "trading_from": self.trading_from,
             "last_equity_ts": self.last_equity_ts,
+            "released_upto": self._released_upto,
         }
 
     def load_state(self, st: dict) -> None:
@@ -210,3 +230,4 @@ class Engine:
             strat.set_state(st["strategies"].get(strat.id, {}))
         self.trading_from = st.get("trading_from", 0)
         self.last_equity_ts = st.get("last_equity_ts", 0)
+        self._released_upto = st.get("released_upto", 0)

@@ -14,8 +14,9 @@ DAYS = 21                  # how far back the health sections look
 
 print(f"== decisions per day (last {DAYS} UTC days): ok / skipped / errors")
 per = defaultdict(lambda: defaultdict(lambda: [0, 0, 0]))
-for ts, s, kind in db.execute("SELECT ts, strategy, kind FROM events WHERE run_id=? AND ts>=? AND kind IN (?,?,?,?)",
-                              (run, today - (DAYS - 1) * DAY, "ml_targets", "ml_skip", "strategy_error", "handler_error")):
+for ts, s, kind in db.execute("SELECT ts, strategy, kind FROM events WHERE run_id=? AND ts>=? AND kind IN (?,?,?,?,?)",
+                              (run, today - (DAYS - 1) * DAY, "ml_targets", "ml_skip", "strategy_error", "handler_error",
+                               "missed_decision")):
     i = {"ml_targets": 0, "ml_skip": 1}.get(kind, 2)
     per[time.strftime("%m-%d", time.gmtime(ts / 1000))][s][i] += 1
 for d in sorted(per):

@@ -17,6 +17,7 @@ import logging
 import os
 import signal
 import time
+import traceback
 from pathlib import Path
 
 import websockets
@@ -39,6 +40,7 @@ STALE_DECISION_MS = 10 * 60_000   # older decisions are "catch-up"
 FAST_DECISION_MS = 15_000         # bar close → decision latency still counted as "on time"
 PORTFOLIO_STALE_MS = 60 * 60_000  # a daily portfolio decision older than this is not acted on
 SAVE_EVERY_S = 60
+DRAIN_S = 900                     # a background task died: let a running decision finish this long before exiting
 HISTORY_THRESHOLD_MS = 20 * 3_600_000
 
 
@@ -106,16 +108,21 @@ class LiveRunner:
             self._dispatch_portfolio(self.engine.portfolio_jobs(now_wall=clock), replay=replay)
         self.save_state()
 
-    def _dispatch_portfolio(self, jobs, *, replay: bool) -> None:
+    def _dispatch_portfolio(self, jobs, *, replay: bool = False) -> None:
+        # Staleness is judged by the wall clock only, so a recent decision released while replaying
+        # missed bars (restart / reconnect soon after 00:00) is still taken. Its orders go live at
+        # the wall-clock time (slow: when answered; fast: now); replayed bars all open before that,
+        # and the broker fills only on bars with ts >= active_from, so there is no look-ahead.
         for st, pctx in jobs:
-            stale = replay or now_ms() - pctx.now > PORTFOLIO_STALE_MS
+            stale = now_ms() - pctx.now > PORTFOLIO_STALE_MS
             pctx.catchup = stale
             if st.slow and not stale:
                 key = (st.id, "*")
                 if key in self.inflight and not self.inflight[key].done():
-                    self.ledger.event(pctx.now, "warn", st.id, "busy", "previous portfolio decision still running")
+                    # error level so the monitor reports it: a decision that never returns blocks every later one
+                    self.ledger.event(pctx.now, "error", st.id, "busy", "previous portfolio decision still running")
                     continue
-                self.inflight[key] = asyncio.create_task(self._slow_portfolio_job(st, pctx))
+                self.inflight[key] = asyncio.create_task(self._slow_portfolio_job(st, pctx, resnap=replay))
             else:
                 targets = self.engine.run_portfolio_job(st, pctx)
                 active = pctx.now if stale else max(pctx.now, now_ms())
@@ -123,22 +130,70 @@ class LiveRunner:
         if jobs:
             self.save_state(force=True)
 
-    async def _slow_portfolio_job(self, st, pctx) -> None:
-        targets = await asyncio.to_thread(self.engine.run_portfolio_job, st, pctx)
-        if self.stop.is_set():
-            return
-        answered = now_ms()
-        self.engine.commit_portfolio(st, pctx, targets, now=answered, active_from=answered)
-        self.save_state(force=True)
+    async def _slow_portfolio_job(self, st, pctx, *, resnap: bool = False) -> None:
+        if resnap:  # released while replaying missed bars: take the snapshot now that the replay is done,
+            pctx = self.engine._pctx(st, pctx.now, False)  # so weights match the marks rebalance will use
+        try:
+            targets = await asyncio.to_thread(self.engine.run_portfolio_job, st, pctx)
+            if self.stop.is_set():
+                self._dropped(st.id, "portfolio", pctx.now)
+                return
+            answered = now_ms()
+            self.engine.commit_portfolio(st, pctx, targets, now=answered, active_from=answered)
+            self.save_state(force=True)
+        except asyncio.CancelledError:  # shutdown while the worker thread was still deciding
+            self._dropped(st.id, "portfolio", pctx.now)
+            raise
+        except Exception as e:  # noqa: BLE001 — nobody awaits this task: an exception would vanish
+            self._job_failed(st.id, "portfolio", pctx.now, e)
 
     async def _slow_job(self, st, ctx, bw, decision: int) -> None:
-        intents = await asyncio.to_thread(self.engine.run_job, st, ctx, bw)
-        if self.stop.is_set():
+        try:
+            intents = await asyncio.to_thread(self.engine.run_job, st, ctx, bw)
+            if self.stop.is_set():
+                self._dropped(st.id, ctx.symbol, decision)
+                return
+            answered = now_ms()
+            # Orders go live only after the answer arrived → latency is paid in fills.
+            self.engine.commit(st, ctx, intents, now=answered, active_from=answered)
+            self.save_state(force=True)
+        except asyncio.CancelledError:
+            self._dropped(st.id, ctx.symbol, decision)
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._job_failed(st.id, ctx.symbol, decision, e)
+
+    def _job_failed(self, sid: str, what: str, decision: int, e: Exception) -> None:
+        """A slow decision failed outside the strategy (e.g. in risk.rebalance after ml_targets was
+        logged). Call from the except block. strategy_error is a 'crit' kind for the monitor."""
+        log.exception("%s: %s decision at %s failed", sid, what, fmt_ms(decision))
+        self.ledger.event(now_ms(), "error", sid, "strategy_error",
+                          f"{what} decision at {fmt_ms(decision)} UTC not (fully) executed: {type(e).__name__}: {e}",
+                          traceback.format_exc(limit=8))
+
+    def _dropped(self, sid: str, what: str, decision: int) -> None:
+        self.ledger.event(now_ms(), "warn", sid, "decision_dropped",
+                          f"{what} decision at {fmt_ms(decision)} UTC still running at shutdown: not executed",
+                          {"decision_ts": decision})
+
+    def _note_missed_decision(self, d: int) -> None:
+        """At start: the portfolio decision at ``d`` (the latest one the previous process could have been
+        running) has no outcome event → it was lost to a kill or a stop. Record it for the reports."""
+        if d <= self.engine.trading_from or d in self.engine._closed:  # nothing before / not released yet
             return
-        answered = now_ms()
-        # Orders go live only after the answer arrived → latency is paid in fills.
-        self.engine.commit(st, ctx, intents, now=answered, active_from=answered)
-        self.save_state(force=True)
+        db, run = self.ledger.db, self.ledger.run_id
+        for st in self.engine.strategies:
+            if not st.portfolio:
+                continue
+            outcome = db.execute("SELECT 1 FROM events WHERE run_id=? AND strategy=? AND ts>=? AND kind IN ('ml_targets',"
+                                 "'ml_skip','strategy_error','missed_decision')", (run, st.id, d)).fetchone()
+            existed = db.execute("SELECT 1 FROM equity WHERE run_id=? AND strategy=? AND ts<?",
+                                 (run, st.id, d)).fetchone()
+            # skip arms added on this resume (did not exist at d) and arms catch-up just released (deciding now)
+            if existed and not outcome and (st.id, "*") not in self.inflight:
+                self.ledger.event(now_ms(), "warn", st.id, "missed_decision",
+                                  f"no outcome for the {fmt_ms(d)} UTC decision: the previous process was "
+                                  "stopped or killed while it ran", {"decision_ts": d})
 
     async def fill_gap(self, sym: str, upto: int) -> None:
         last = self.last_ts(sym)
@@ -230,6 +285,8 @@ class LiveRunner:
     async def consumer(self) -> None:
         while not self.stop.is_set():
             item = await self.queue.get()
+            if item[1] in self.engine.delisted:
+                continue
             try:
                 if item[0] == "bar":
                     await self.handle_bar(item[1], item[2])
@@ -237,8 +294,28 @@ class LiveRunner:
                     upto = now_ms() - now_ms() % self.match_ms - self.match_ms
                     await self.fill_gap(item[1], upto)
             except Exception as e:  # noqa: BLE001
+                if await self._check_delisted(item[1], e):
+                    continue
                 log.exception("bar handling failed")
                 self.ledger.event(now_ms(), "error", None, "handler_error", f"{type(e).__name__}: {e}")
+
+    async def _check_delisted(self, sym: str, err: Exception) -> bool:
+        """OKX answered 51001 (instrument does not exist) for ``sym``. If its instrument list agrees,
+        the symbol is gone for good: Engine.mark_delisted. True when handled; never raises."""
+        if "code=51001" not in str(err) or sym not in self.engine.symbols:
+            return False
+        try:
+            listed = await asyncio.to_thread(self.rest.instruments, "SWAP")
+            if not listed or sym in listed:
+                return False
+            log.error("%s is no longer listed on OKX: dropped, positions settled at the last mark", sym)
+            self.engine.mark_delisted(sym, now_ms(), f"OKX: {err}")
+            self._last_bar_wall.pop(sym, None)
+            self.save_state(force=True)
+            return True
+        except Exception:  # noqa: BLE001 — must not kill the consumer
+            log.exception("delisting check for %s failed", sym)
+            return False
 
     async def funding_poll(self) -> None:
         while not self.stop.is_set():
@@ -291,14 +368,40 @@ class LiveRunner:
                 loop.add_signal_handler(sig, self.stop.set)
             except NotImplementedError:
                 pass
+        last = max(self.engine.broker.last_bar_ts.values(), default=0) + self.match_ms
         await self.catch_up()
+        self._note_missed_decision(last - last % self.engine.strat_ms)
         self.save_state(force=True)
-        tasks = [asyncio.create_task(c) for c in (self.ws_loop(), self.consumer(), self.funding_poll(), self.watchdog())]
-        await self.stop.wait()
-        for t in tasks:
+        tasks = [asyncio.create_task(getattr(self, n)(), name=n)
+                 for n in ("ws_loop", "consumer", "funding_poll", "watchdog")]
+        stopped = asyncio.create_task(self.stop.wait())
+        await asyncio.wait([stopped, *tasks], return_when=asyncio.FIRST_COMPLETED)
+        # The loops only return once stop is set: a task done before that died. The process would stay
+        # "active" doing nothing useful, so exit non-zero and let systemd (Restart=always) resume the run,
+        # after the decisions already running are committed (a restart would lose them).
+        died = None if self.stop.is_set() else next(t for t in tasks if t.done())
+        if died is not None:
+            exc = None if died.cancelled() else died.exception()
+            why = f"{died.get_name()}: {type(exc).__name__}: {exc}" if exc else f"{died.get_name()} exited"
+            log.error("background task died (%s); stopping so the service restarts", why, exc_info=exc)
+            self.ledger.event(now_ms(), "error", None, "task_died", why)
+            deadline = time.monotonic() + DRAIN_S
+            busy = [t for t in self.inflight.values() if not t.done()]
+            while busy and not self.stop.is_set() and time.monotonic() < deadline:  # SIGTERM ends the drain
+                await asyncio.wait([*busy, stopped], timeout=deadline - time.monotonic(),
+                                   return_when=asyncio.FIRST_COMPLETED)
+                busy = [t for t in busy if not t.done()]
+            self.stop.set()
+        for t in (*tasks, stopped):
             t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, stopped, return_exceptions=True)
+        busy = [t for t in self.inflight.values() if not t.done()]
+        for t in busy:  # their worker threads cannot be interrupted; each job records decision_dropped
+            t.cancel()
+        await asyncio.gather(*busy, return_exceptions=True)
         self.save_state(force=True)
+        if died is not None:
+            raise RuntimeError(f"background task died ({why}); exiting for a restart")
 
 
 def acquire_paper_lock(db_path: Path):
@@ -326,7 +429,11 @@ async def run_paper(cfg: Config, *, resume_run: str | None = None, max_minutes: 
     rest = OkxRest()
     store = Store(cfg.store_dir, cfg.archive_dir)
     all_inst = await asyncio.to_thread(rest.instruments, "SWAP")
-    instruments = {s: all_inst[s] for s in all_inst if s in set(cfg.symbols) | {x for st in cfg.enabled_strategies for x in st.symbols}}
+    wanted = set(cfg.symbols) | {x for st in cfg.enabled_strategies for x in st.symbols}
+    instruments = {s: all_inst[s] for s in all_inst if s in wanted}
+    delisted = sorted(wanted - set(instruments))
+    if len(delisted) > max(2, len(wanted) // 10):  # an incomplete instrument list, not delistings
+        raise ValueError(f"OKX does not list {len(delisted)} configured symbols {delisted[:5]}...; not starting")
     store.save_instruments({**store.load_instruments(), **instruments})
 
     funding = FundingBook(cfg.costs.default_funding_rate, cfg.costs.default_funding_interval_h, live=True)
@@ -352,7 +459,7 @@ async def run_paper(cfg: Config, *, resume_run: str | None = None, max_minutes: 
     if llm is not None and not llm.configured():
         log.warning("LLM strategies enabled but relay not configured (.env) — they will not trade")
 
-    engine = Engine(cfg, instruments, funding, ledger, matching_tf=cfg.matching_tf, llm=llm)
+    engine = Engine(cfg, instruments, funding, ledger, matching_tf=cfg.matching_tf, llm=llm, delisted=delisted)
     strat_ms, match_ms = engine.strat_ms, engine.match_ms
     if state:
         engine.load_state(state)
@@ -376,6 +483,10 @@ async def run_paper(cfg: Config, *, resume_run: str | None = None, max_minutes: 
                      f"first decision at {fmt_ms(bucket + strat_ms)} UTC",
                      {"strategies": [s.id for s in engine.strategies], "symbols": engine.symbols})
         log.info("paper run %s started; first decision at %s UTC", run_id, fmt_ms(bucket + strat_ms))
+    held = {s for a in engine.broker.accounts.values() for s in a.positions}
+    for sym in sorted(set(delisted) | (held - set(all_inst))):  # also positions left in removed candidates
+        log.warning("%s: OKX no longer lists it; dropped from this run", sym)
+        engine.mark_delisted(sym, now_ms(), "not in OKX's instrument list at start-up")
 
     runner = LiveRunner(cfg, engine, rest, ledger, funding, max_minutes=max_minutes)
     try:

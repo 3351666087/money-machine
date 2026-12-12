@@ -197,6 +197,26 @@ class Broker:
             reduce_only=True, tag=tag,
         )
 
+    def settle(self, symbol: str, ts: int, reason: str) -> dict[str, float]:
+        """Close every account's position in ``symbol`` at its last mark (taker fee, no slippage, as
+        in a liquidation) and cancel its orders: the instrument gets no more bars (delisted).
+        Returns {strategy: signed qty settled}."""
+        px = self.marks.get(symbol)
+        out = {}
+        for acct in self.accounts.values():
+            for o in acct.open_orders(symbol):
+                self.cancel(acct, o, ts, reason)
+            p = acct.positions.get(symbol)
+            if p is None or abs(p.qty) <= EPS:
+                continue
+            out[acct.strategy] = p.qty
+            side: Side = "sell" if p.qty > 0 else "buy"
+            qty, mark = abs(p.qty), px if px is not None else p.avg_px
+            fee = qty * mark * self.taker_fee
+            realized = self._apply_fill(acct, p, symbol, side, qty, mark, fee, ts, None, reason=reason)
+            self.ledger.fill(acct.strategy, 0, symbol, side, reason, qty, mark, fee, "taker", realized, ts)
+        return out
+
     # ── market data ──────────────────────────────────────────────────────
     def on_bar(self, symbol: str, bar: Bar) -> None:
         """Process one *closed* matching bar for ``symbol``."""

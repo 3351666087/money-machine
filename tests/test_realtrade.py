@@ -417,3 +417,202 @@ def test_live_weights_and_returns_match_the_backtest_day_by_day(tmp_path):
     live_ret = np.array(equity[1:]) / np.array(equity[:-1]) - 1
     assert np.allclose(bt["net"].to_numpy()[:-1], live_ret, atol=2e-5)
     assert crit(tr) == []
+
+
+# ── monitoring: the account's ledger in the alerts and the daily report ──────────────────────────────
+def today() -> int:
+    import time
+
+    return int(time.time() * 1000) // DAY * DAY
+
+
+def test_watch_is_silent_until_installed_then_reports_what_the_ledger_recorded(tmp_path, monkeypatch):
+    import time
+
+    from moneymachine.realtrade import watch
+
+    monkeypatch.delenv("MM_REAL_DEMO", raising=False)
+    root, start = tmp_path / "t1c", time.time() - 1
+    assert watch.problems(root, now=start, since=start, enabled=False) == [] and watch.summary(root, now=start) == []
+    assert [p[:2] for p in watch.problems(root, now=start, since=start, enabled=True)] == [("real:ledger", "crit")]
+    t0 = today()
+    tr, ex, _, _ = make(tmp_path, closes(+1, end=t0), at=t0 + 60_000, max_order_usdt=50.0, max_day_usdt=50.0)
+    assert tr.run_once() == "partial" and ex.log == []                    # both buys are above the caps
+    got = watch.problems(root, now=time.time(), since=start, enabled=True)
+    keys = {k for k, _, _ in got}
+    assert {k.split(":")[2] for k in keys} == {"cap_refused", "target_miss", "decision_partial"}
+    assert all(lv == "crit" and m.startswith("T1c 真钱账户 ") for _, lv, m in got)
+    assert any("订单超过设定的上限，没有下单：BTC-USDT" in m for _, _, m in got)
+    tr.L.event("crit", "cap_refused", "BTC-USDT: buy of 7.01 USDT is above the configured caps (order 50, day 50); not traded")
+    again = watch.problems(root, now=time.time(), since=start, enabled=True)
+    assert {k for k, _, _ in again} == keys                               # other numbers, same problem, same key
+    assert watch.problems(root, now=time.time(), since=time.time() + 1, enabled=True) == []     # old events drop out
+    monkeypatch.setenv("MM_REAL_DEMO", "1")                               # a demo account is never called real money
+    demo = watch.problems(root, now=time.time(), since=start, enabled=True) + [("", "", m) for m in watch.summary(root, now=time.time())]
+    assert demo and all("T1c 模拟交易账户" in m and "真钱" not in m for _, _, m in demo)
+
+
+def test_watch_flags_missing_runs_and_halts(tmp_path, monkeypatch):
+    import time
+
+    from moneymachine.realtrade import watch
+
+    monkeypatch.delenv("MM_REAL_DEMO", raising=False)
+    t0 = today()
+    tr, _, _, _ = make(tmp_path, closes(-1, end=t0), at=t0 + 60_000)
+    assert tr.run_once() == "done"
+    root, now = tmp_path / "t1c", time.time()
+    look = lambda minutes, enabled=True: [p[:2] for p in watch.problems(root, now=now + minutes * 60, since=now + 1, enabled=enabled)]
+    assert look(39) == []                                                 # a trading run may take 25 minutes
+    assert look(41) == [("real:stale", "crit")]
+    assert look(41, enabled=False) == []                                  # installed, timer off: nothing is expected
+    tr.L.set("halted", True)
+    assert look(1) == [("real:halted", "warn")] and look(1, enabled=False) == [("real:halted", "warn")]
+    tr.L.set("halted", False)
+    tr.stop_file.write_text("x")
+    (msg,) = [m for _, _, m in watch.problems(root, now=now, since=now + 1, enabled=True)]
+    assert "STOP" in msg
+
+
+def test_daily_report_lines_show_equity_position_decision_and_cost(tmp_path, monkeypatch):
+    import time
+
+    from moneymachine.realtrade import watch
+
+    monkeypatch.delenv("MM_REAL_DEMO", raising=False)
+    t0 = today()
+    tr, _, clock, _ = make(tmp_path, closes(+1, end=t0), at=t0 + 60_000)
+    assert watch.summary(tmp_path / "t1c", now=time.time()) == ["T1c 真钱账户：已安装，还没有成功运行过"]
+    assert tr.run_once() == "done"
+    clock.sleep(300)
+    assert tr.run_once() == "idle"                                        # this run records the account after the trades
+    account, decision, cost = watch.summary(tmp_path / "t1c", now=time.time())
+    snap, new, f = tr.snapshot(), json.loads(tr.L.decision(t0)["new"]), tr.fills()
+    assert f"权益 {snap.equity:,.2f} USDT" in account and "状态 正常" in account
+    assert all(f"{i.split('-')[0]} {snap.w[i]:.0%}" in account for i in new)
+    assert "今日决策（已完成）" in decision and all(f"{i.split('-')[0]} 信号 +1.00 → 仓位 {new[i]:.0%}" in decision for i in new)
+    assert f"累计成交 {len(f)} 笔" in cost and f"{(f.cost_bp * f.notional).sum() / f.notional.sum():.1f} bp" in cost
+    tr.L.set("halted", True)
+    assert "状态 停机" in watch.summary(tmp_path / "t1c", now=time.time())[0]
+    late = watch.summary(tmp_path / "t1c", now=time.time() + 86_400)     # tomorrow, before that day's decision
+    assert late[1].endswith("今日决策：还没有")
+
+
+def test_monitor_pushes_an_account_problem_once_and_puts_the_account_in_the_daily_report(tmp_path, monkeypatch):
+    import time
+
+    from moneymachine.ledger import Ledger as PaperLedger
+    from moneymachine.monitor import run_once
+
+    monkeypatch.delenv("MM_REAL_DEMO", raising=False)
+    lg = PaperLedger(tmp_path / "v2.sqlite", "r1")
+    lg.start_run("t", "paper", "")
+    lg.save_state(0, {"broker": {"accounts": {}, "marks": {}, "last_bar_ts": {}}})
+    lg.commit()
+    t0 = today()
+    tr, _, _, _ = make(tmp_path, closes(+1, end=t0), at=t0 + 60_000, max_order_usdt=50.0, max_day_usdt=50.0)
+    assert tr.run_once() == "partial"
+    got, now = [], int(time.time() * 1000)
+    probe = {"state": lambda s: "active", "memory": lambda s: (0, 0), "disk_free": lambda p: 10 * 2**30,
+             "timer_enabled": lambda name: True}
+    kw = dict(probe=probe, sender=lambda t, x: got.append((t, x)) or ["email"], summary_after_min=24 * 60,
+              real_root=tmp_path / "t1c")
+    db, st = tmp_path / "v2.sqlite", tmp_path / "m.json"
+    run_once(db, st, now_ms=now, **kw)
+    assert [t for t, _ in got] == ["【刷钱机告警】"] and "T1c 真钱账户 订单超过设定的上限" in got[0][1]
+    run_once(db, st, now_ms=now + 300_000, **kw)
+    assert len(got) == 1                                                  # still open: not sent again
+    quiet = []
+    run_once(db, tmp_path / "other.json", now_ms=now, **{**kw, "real_root": None, "sender": lambda t, x: quiet.append(t) or ["email"]})
+    assert quiet == []                                                    # not asked to watch it: nothing about it
+    run_once(db, st, now_ms=now + 600_000, **{**kw, "summary_after_min": 0, "funding": lambda ms: "资金费观察：测试行"})
+    title, text = got[-1]
+    assert title == "【刷钱机日报】" and "T1c 真钱账户：权益 1,000.00 USDT" in text and "资金费观察：测试行" in text
+    assert "今日决策（没有全部完成）" in text
+    lg.close()
+
+
+def test_funding_watch_line_and_its_fixed_trigger():
+    from moneymachine.monitor import funding_line
+
+    now, step = T0 + 5 * 3_600_000, 8 * 3_600_000
+
+    def feed(btc, eth, days=50, until=0):
+        """One settlement every 8 hours; ``btc`` / ``eth`` give the rate at time t."""
+        rate = {"BTC-USDT-SWAP": btc, "ETH-USDT-SWAP": eth}
+        return lambda inst, since: [(t, rate[inst](t)) for t in range(now - days * DAY, now - until * DAY, step)]
+
+    flat = lambda r: (lambda t: r)
+    low = funding_line(now, feed(flat(0.00001), flat(-0.00002)))          # 3 a day: +1.1% and −2.2% a year
+    assert "BTC 7 天 +1.1%、30 天 +1.1%" in low and "ETH 7 天 -2.2%、30 天 -2.2%" in low
+    assert "未达到，现在 -0.5%" in low and "需要处理" not in low
+    assert funding_line(now, feed(flat(0.0001), flat(0.0001))).startswith("【需要处理】")       # 10.95% for all 14 days
+    assert funding_line(now, feed(flat(0.0002), flat(0.0))).startswith("【需要处理】")          # it is the average of the two
+    assert "未达到，现在 +5.5%" in funding_line(now, feed(flat(0.0001), flat(0.0)))
+    # 10.95% only since 35 days ago: the 30-day average is 10.95% for windows ending 0–5 days ago, then
+    # 10.59%, 10.22%, 9.86% → at or above 10% on 8 days in a row, short of 14
+    rising = lambda t: 0.0001 if t >= now - 35 * DAY else 0.0
+    assert "：已连续 8 天达到，" in funding_line(now, feed(rising, rising))
+    assert "数据不完整" in funding_line(now, feed(flat(0.0001), flat(0.0001), days=20))
+    assert "数据不完整" in funding_line(now, feed(flat(0.0001), flat(0.0001), until=3))
+
+    def broken(inst, since):
+        raise RuntimeError("boom")
+
+    assert funding_line(now, broken) == "资金费观察：查询失败 — RuntimeError: boom"
+
+
+# ── busy exchange, and the demo-only drill ───────────────────────────────────────────────────────────
+def test_reads_are_asked_again_when_okx_is_busy_but_orders_are_never_resent():
+    def busy_client(answers: list, seen: list, naps: list) -> OkxSpot:
+        def handler(req: httpx.Request) -> httpx.Response:
+            seen.append(req)
+            a = answers[min(len(seen), len(answers)) - 1]
+            return httpx.Response(a, text="slow down") if isinstance(a, int) else httpx.Response(200, json=a)
+        return OkxSpot("KEYZZ", "SECRETZZ", "PASSZZ", demo=False, sleep=naps.append,
+                       http=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    limit, ok = {"code": "50011", "msg": "Rate limit reached", "data": []}, {"code": "0", "data": [{"x": 1}]}
+    seen, naps = [], []
+    assert busy_client([limit, 429, ok], seen, naps)._request("GET", "/api/v5/account/balance") == [{"x": 1}]
+    assert len(seen) == 3 and naps == [0.5, 1.0]
+    seen, naps = [], []
+    with pytest.raises(TradeError, match="50011"):                        # still busy after four tries: give up
+        busy_client([limit], seen, naps)._request("GET", "/api/v5/account/balance")
+    assert len(seen) == 4 and naps == [0.5, 1.0, 2.0]
+    seen, naps = [], []
+    with pytest.raises(TradeError, match="50011"):                        # an order is sent once; the trader asks what happened
+        busy_client([limit], seen, naps).place("BTC-USDT", "buy", Decimal("0.001"), Decimal("50000"), "ioc", "T1c1")
+    assert len(seen) == 1 and naps == []
+    seen, naps = [], []
+    with pytest.raises(TradeError, match="51008"):                        # an ordinary refusal is not retried either
+        busy_client([{"code": "51008", "msg": "insufficient", "data": []}], seen, naps)._request("GET", "/api/v5/account/balance")
+    assert len(seen) == 1
+
+
+def test_drill_is_demo_only_and_walks_the_whole_order_path(tmp_path):
+    tr, ex, _, _ = make(tmp_path, closes(-1))
+    with pytest.raises(TradeError, match="demo trading only"):            # the fake has no demo flag: a real account
+        tr.drill()
+    assert ex.log == []
+    ex.demo, ex.maker = True, "rest"                                      # post-only orders are never hit
+    out = tr.drill()
+    assert out["status"] == "ok" and all(out[i]["unsold"] == "0E-8" or Decimal(out[i]["unsold"]) == 0 for i in tr.cfg.insts)
+    seen = {(x[0], x[1], x[2]) for x in ex.log}
+    assert seen == {(i, s, k) for i in tr.cfg.insts for s in ("buy", "sell") for k in ("post_only", "ioc")}
+    assert all(ex.bal[c] * ex.px[f"{c}-USDT"] < Decimal("0.01") for c in ("BTC", "ETH"))
+    tally = tr.tally()
+    assert tally["orders"] == len(ex.log) and tally["filled_in_full"] == 4 and tally["cancelled_unfilled"] == len(ex.log) - 4
+    assert tally["filled_in_part"] == 0 and tally["problems"] == {}
+    assert tr.run_once() == "done"                                        # the rule still holds nothing…
+    assert tr.L.events("warn") == [] and crit(tr) == []                   # …and the drill's fills are not an unexplained flow
+    ex.maker = "half"
+    assert tr.drill()["status"] == "ok" and tr.tally()["filled_in_part"] > 0
+
+
+def test_drill_respects_the_order_cap(tmp_path):
+    tr, ex, _, _ = make(tmp_path, closes(-1), max_order_usdt=10.0)
+    ex.demo = True
+    with pytest.raises(TradeError, match="above the per-order cap"):
+        tr.drill()
+    assert ex.log == []

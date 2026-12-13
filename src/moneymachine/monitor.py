@@ -14,6 +14,8 @@ Checks (each yields an alert key, so the same problem is not re-sent every run):
   - service memory vs its MemoryMax, free disk
   - drawdown of each strategy from its peak
   - forward-collector files still growing
+  - the trend account on OKX spot (demo or real money), when installed: problems its own ledger recorded,
+    runs that stopped coming, a halt. Its lines and a funding-rate watch line go into the daily report
 
 Channels (set in the server's .env; none set → journal only):
   MM_ALERT_FEISHU_WEBHOOK   Feishu custom bot webhook URL
@@ -44,6 +46,8 @@ DAY = 86_400_000
 MAX_PUSH_PER_DAY = 3        # immediate alerts a UTC day; anything beyond waits for the daily report
 DIGEST_MAX = 200            # lines kept for the next report if delivery keeps failing
 EVENT_LOOKBACK_MS = 10 * 60_000
+REAL_ROOT = Path("runs/real/t1c")            # the trend account's own folder (realtrade), relative to the app
+REAL_TIMER = "money-machine-real.timer"
 NAMES = {"ML_v2": "机器学习策略", "S0_hold_btc": "买入持有BTC", "P0_placebo": "随机对照组",
          "A1a_smoothed": "探索组·信号平滑", "P2_placebo_smoothed": "随机对照·平滑",
          "B1b_concentrated": "探索组·小资金集中", "P1_placebo_concentrated": "随机对照·小资金集中",
@@ -69,6 +73,10 @@ def _systemctl(*args: str) -> str:
 
 def service_state(name: str) -> str:
     return _systemctl("is-active", name) or "unknown"
+
+
+def timer_enabled(name: str) -> bool:
+    return _systemctl("is-enabled", name) == "enabled"
 
 
 def service_memory(name: str) -> tuple[int, int]:
@@ -162,7 +170,50 @@ def check(db_path: Path, *, now_ms: int, since_ms: int,
     return alerts
 
 
-def daily_summary(db_path: Path) -> str:
+def real_alerts(root: Path, *, now_ms: int, since_ms: int, enabled: bool) -> list[Alert]:
+    """The trend account's ledger (its own file and clock in seconds); silent when it is not installed."""
+    from moneymachine.realtrade import watch
+
+    return [Alert(*p) for p in watch.problems(root, now=now_ms / 1000, since=since_ms / 1000, enabled=enabled)]
+
+
+def funding_line(now_ms: int, fetch=None, *, level: float = 0.10, need_days: int = 14) -> str:
+    """Funding actually settled on the BTC and ETH perps, annualised: the gross yield of a spot-long /
+    perp-short carry before costs. The re-evaluation trigger is fixed in
+    research/2026-10-15_刷钱机v4_结果.md §5: the two coins' 30-day average at or above ``level`` on each of
+    the last ``need_days`` days."""
+    try:
+        if fetch is None:
+            from moneymachine.market.okx_rest import OkxRest
+
+            fetch = OkxRest().funding_recent
+        span = 30 + need_days
+        rates = {c: fetch(f"{c}-USDT-SWAP", now_ms - (span + 1) * DAY) for c in ("BTC", "ETH")}
+        for c, rows in rates.items():
+            if not rows or min(t for t, _ in rows) > now_ms - span * DAY + DAY or max(t for t, _ in rows) < now_ms - DAY:
+                return f"资金费观察：{c} 的数据不完整，今天不计算"
+
+        def ann(c: str, end: int, days: int) -> float:
+            return sum(r for t, r in rates[c] if end - days * DAY <= t < end) / days * 365
+
+        def both(end: int) -> float:
+            return (ann("BTC", end, 30) + ann("ETH", end, 30)) / 2
+
+        run = 0
+        while run < need_days and both(now_ms - run * DAY) >= level:
+            run += 1
+        head = "；".join(f"{c} 7 天 {ann(c, now_ms, 7):+.1%}、30 天 {ann(c, now_ms, 30):+.1%}" for c in ("BTC", "ETH"))
+        rule = f"两者 30 天平均 ≥ {level:.0%}，连续 {need_days} 天"
+        if run >= need_days:
+            return (f"【需要处理】资金费重评条件已满足（{rule}），现在 {both(now_ms):+.1%}："
+                    f"按 v4 结果第 5 节重评资金费套利。{head}（年化）")
+        tail = f"已连续 {run} 天达到" if run else "未达到"
+        return f"资金费观察（年化）：{head}。重评条件（{rule}）：{tail}，现在 {both(now_ms):+.1%}"
+    except Exception as e:  # noqa: BLE001 — a failed lookup must not cost the daily report
+        return f"资金费观察：查询失败 — {type(e).__name__}: {str(e)[:120]}"
+
+
+def daily_summary(db_path: Path, *, real_root: Path | None = None, funding=None) -> str:
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     run_id, created = db.execute(
         "SELECT run_id, created_at FROM runs WHERE mode='paper' ORDER BY created_at DESC LIMIT 1").fetchone()
@@ -187,6 +238,15 @@ def daily_summary(db_path: Path) -> str:
     okx = okx_line()
     if okx:
         lines.append(okx)
+    if real_root is not None:
+        try:
+            from moneymachine.realtrade import watch
+
+            lines += watch.summary(real_root, now=time.time())
+        except Exception as e:  # noqa: BLE001 — the rest of the report still goes out
+            lines.append(f"趋势账户（OKX 现货）：读取账本失败 — {type(e).__name__}: {str(e)[:120]}")
+    if funding is not None:
+        lines.append(funding(int(time.time() * 1000)))
     return "\n".join(lines)
 
 
@@ -261,13 +321,20 @@ def send(title: str, text: str) -> list[str] | None:
 
 
 def run_once(db_path: Path, state_path: Path, *, collect_dir: Path | None = None, summary_after_min: int = 40,
-             now_ms: int | None = None, probe=None, sender=send) -> dict:
+             now_ms: int | None = None, probe=None, sender=send, real_root: Path | None = None, funding=None) -> dict:
     now_ms = now_ms or int(time.time() * 1000)
     state = _load_state(state_path, now_ms)
     # look back: event rows carry their own ts but become visible only when the ledger commits, up to
     # minutes later. Re-reading is harmless, event keys stay in "open" while they are in the window.
-    alerts = check(db_path, now_ms=now_ms, since_ms=state.get("last_run", now_ms - 600_000) - EVENT_LOOKBACK_MS,
+    since_ms = state.get("last_run", now_ms - 600_000) - EVENT_LOOKBACK_MS
+    alerts = check(db_path, now_ms=now_ms, since_ms=since_ms,
                    collect_dir=collect_dir, probe=probe, open_keys=tuple(state["open"]))
+    if real_root is not None:
+        try:
+            alerts += real_alerts(real_root, now_ms=now_ms, since_ms=since_ms,
+                                  enabled=(probe or {}).get("timer_enabled", timer_enabled)(REAL_TIMER))
+        except Exception as e:  # noqa: BLE001 — being unable to read it is itself the alert
+            alerts.append(Alert("real:watch", "crit", f"趋势账户（OKX 现货）的账本读不出来：{type(e).__name__}: {str(e)[:120]}"))
     if probe is None and now_ms - state.get("okx_checked", 0) > 3_600_000:   # real account: hourly, read-only
         state["okx_checked"] = now_ms
         line = okx_line()
@@ -312,7 +379,8 @@ def run_once(db_path: Path, state_path: Path, *, collect_dir: Path | None = None
     msgs = {k: v for k, v in msgs.items() if k in open_}
     if now_ms % DAY > summary_after_min * 60_000 and state.get("summary_day") != day:
         try:
-            if sender("【刷钱机日报】", daily_summary(db_path) + _report_tail(digest, open_, msgs)) != []:
+            text = daily_summary(db_path, real_root=real_root, funding=funding)
+            if sender("【刷钱机日报】", text + _report_tail(digest, open_, msgs)) != []:
                 state["summary_day"] = day
                 digest = []
         except Exception as e:  # noqa: BLE001

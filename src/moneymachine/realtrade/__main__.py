@@ -5,6 +5,7 @@
   python -m moneymachine.realtrade run-once                 # one run (the systemd timer calls this)
   python -m moneymachine.realtrade status | report
   python -m moneymachine.realtrade stop | resume --yes | flatten --yes | smoke --yes
+  python -m moneymachine.realtrade drill --yes              # demo trading only: small buy and sell of each coin
 """
 from __future__ import annotations
 
@@ -42,10 +43,10 @@ class PublicView:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m moneymachine.realtrade", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["plan", "check", "run-once", "status", "report", "stop", "resume", "flatten", "smoke"])
+    ap.add_argument("cmd", choices=["plan", "check", "run-once", "status", "report", "stop", "resume", "flatten", "smoke", "drill"])
     ap.add_argument("--config", default="configs/real_t1c.toml")
     ap.add_argument("--assume-usdt", type=float, help="plan only: pretend the account holds this much USDT and no coins")
-    ap.add_argument("--yes", action="store_true", help="required for resume, flatten and smoke")
+    ap.add_argument("--yes", action="store_true", help="required for resume, flatten, smoke and drill")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -93,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
             "problems": [dict(e) for e in tr.L.events("crit")][-5:]}, indent=1, default=str, ensure_ascii=False))
         return 0
     if a.cmd == "report":
+        print(json.dumps(tr.tally(), indent=1, ensure_ascii=False))
         f = tr.fills()
         if f.empty:
             print("no fills yet")
@@ -115,6 +117,8 @@ def main(argv: list[str] | None = None) -> int:
         print(tr.flatten())
     elif a.cmd == "smoke":
         print(json.dumps(tr.smoke(), indent=1))
+    elif a.cmd == "drill":
+        print(json.dumps(tr.drill(), indent=1))
     return 0
 
 

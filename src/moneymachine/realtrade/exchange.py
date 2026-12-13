@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import json
 import os
+import time
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from urllib.parse import urlencode
@@ -32,6 +33,9 @@ GET_ALLOWED = ("/api/v5/account/config", "/api/v5/account/balance", "/api/v5/tra
                "/api/v5/trade/orders-pending", "/api/v5/public/instruments", "/api/v5/market/ticker")
 POST_ALLOWED = ("/api/v5/trade/order", "/api/v5/trade/cancel-order")
 ORDER_KINDS = ("post_only", "ioc")
+# OKX "try again" answers (docs-v5 error codes): service unavailable, endpoint timeout, rate limit, systems busy
+BUSY = ("50001", "50004", "50011", "50013")
+READ_TRIES = 4
 FINAL_STATES = ("filled", "canceled", "mmp_canceled")
 NOT_FOUND = ("51603",)                              # order does not exist
 ALREADY_DONE = ("51400", "51401", "51402", "51410")  # cancel: already filled / cancelled / being cancelled
@@ -73,7 +77,7 @@ def _plain(x) -> str:
 
 class OkxSpot:
     def __init__(self, key: str | None = None, secret: str | None = None, passphrase: str | None = None,
-                 demo: bool | None = None, http: httpx.Client | None = None):
+                 demo: bool | None = None, http: httpx.Client | None = None, sleep=time.sleep):
         self._key = key if key is not None else os.environ.get("MM_REAL_API_KEY", "")
         self._secret = secret if secret is not None else os.environ.get("MM_REAL_SECRET_KEY", "")
         self._pass = passphrase if passphrase is not None else os.environ.get("MM_REAL_PASSPHRASE", "")
@@ -83,6 +87,7 @@ class OkxSpot:
         if missing:
             raise TradeError(f"trading credentials missing in .env: {', '.join(missing)}")
         self.http = http or httpx.Client(timeout=15)
+        self._sleep = sleep
 
     def __repr__(self) -> str:  # never show credentials
         return f"OkxSpot(<credentials hidden>, demo={self.demo})"
@@ -94,25 +99,36 @@ class OkxSpot:
             raise PermissionError(f"spot trading client: {method} {path} is not allowed")
         query = ("?" + urlencode(params)) if params else ""
         payload = json.dumps(body, separators=(",", ":")) if body is not None else ""
-        ts = dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        mac = hmac.new(self._secret.encode(), f"{ts}{method}{path}{query}{payload}".encode(), hashlib.sha256)
-        headers = {"OK-ACCESS-KEY": self._key, "OK-ACCESS-SIGN": base64.b64encode(mac.digest()).decode(),
-                   "OK-ACCESS-TIMESTAMP": ts, "OK-ACCESS-PASSPHRASE": self._pass,
-                   "Content-Type": "application/json"}
-        if self.demo:
-            headers["x-simulated-trading"] = "1"
-        r = self.http.request(method, BASE + path + query, headers=headers, content=payload or None)
-        try:
-            j = r.json()
-        except ValueError:
-            raise TradeError(f"HTTP {r.status_code} from OKX (not JSON)") from None
-        data = j.get("data") or []
-        code = str(j.get("code"))
-        if code != "0":
-            d0 = data[0] if data and isinstance(data[0], dict) else {}
-            scode = str(d0.get("sCode", ""))
-            raise TradeError(f"OKX error {code}/{scode}: {d0.get('sMsg') or j.get('msg')}", code, scode or code)
-        return data
+        for attempt in range(READ_TRIES):
+            # a read can simply be asked again when OKX is busy or rate-limits; an order or a cancel is never
+            # re-sent here: the trader decides that, after asking what happened to it
+            again = method == "GET" and attempt < READ_TRIES - 1
+            ts = dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            mac = hmac.new(self._secret.encode(), f"{ts}{method}{path}{query}{payload}".encode(), hashlib.sha256)
+            headers = {"OK-ACCESS-KEY": self._key, "OK-ACCESS-SIGN": base64.b64encode(mac.digest()).decode(),
+                       "OK-ACCESS-TIMESTAMP": ts, "OK-ACCESS-PASSPHRASE": self._pass,
+                       "Content-Type": "application/json"}
+            if self.demo:
+                headers["x-simulated-trading"] = "1"
+            r = self.http.request(method, BASE + path + query, headers=headers, content=payload or None)
+            try:
+                j = r.json()
+            except ValueError:
+                if again and r.status_code in (429, 503):
+                    self._sleep(0.5 * 2 ** attempt)
+                    continue
+                raise TradeError(f"HTTP {r.status_code} from OKX (not JSON)") from None
+            data = j.get("data") or []
+            code = str(j.get("code"))
+            if again and code in BUSY:
+                self._sleep(0.5 * 2 ** attempt)
+                continue
+            if code != "0":
+                d0 = data[0] if data and isinstance(data[0], dict) else {}
+                scode = str(d0.get("sCode", ""))
+                raise TradeError(f"OKX error {code}/{scode}: {d0.get('sMsg') or j.get('msg')}", code, scode or code)
+            return data
+        raise TradeError("unreachable")       # the last attempt always returns or raises
 
     # ── account ──────────────────────────────────────────────────────────
     def check(self) -> dict:

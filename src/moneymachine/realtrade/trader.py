@@ -34,6 +34,7 @@ import pandas as pd
 
 from moneymachine.ml import trend as T
 from moneymachine.realtrade.exchange import INSUFFICIENT, OrderState, TradeError, ceil_to, floor_to
+from moneymachine.realtrade.watch import fill_costs
 
 DAY = 86_400_000
 MAX_ORDERS_PER_LEG = 40
@@ -426,11 +427,12 @@ class Trader:
             self.sleep(1)
         raise TradeError(f"order {cid} was sent but the exchange does not show it")
 
-    def _work(self, inst: str, side: str, qty: Decimal, t: int, mid: Decimal, maker: bool = True) -> Decimal:
+    def _work(self, inst: str, side: str, qty: Decimal, t: int, mid: Decimal, maker: bool = True,
+              wait_s: float | None = None) -> Decimal:
         """Trade ``qty``: post-only at the touch until the maker window ends, then capped IOC. Returns what is left."""
         sp, left, sent = self.spec(inst), qty, 0
         cap = Decimal(str(self.cfg.taker_cap_bp)) / Decimal(10_000)
-        deadline = self.now() + (self.cfg.maker_wait_s * 1000 if maker else 0)
+        deadline = self.now() + ((self.cfg.maker_wait_s if wait_s is None else wait_s) * 1000 if maker else 0)
         tries_left = self.cfg.taker_tries
         while left >= sp["min"] and sent < MAX_ORDERS_PER_LEG:
             making = self.now() < deadline
@@ -529,20 +531,54 @@ class Trader:
             self._remember(self.snapshot())
             return {"status": "ok", "bought": str(qty - left), "sold": str(got), "cost_usdt": cost}
 
+    def drill(self, usdt: float = 15.0, wait_s: float = 90.0) -> dict:
+        """Demo trading only: buy a small amount of each coin and sell it again through the full order path
+        (post-only, reprice, capped IOC), so the path can be exercised on days when the rule holds nothing.
+        Refused on a real account: there the rule is the only thing that trades."""
+        if getattr(self.x, "demo", False) is not True:
+            raise TradeError("drill runs on demo trading only (MM_REAL_DEMO=1 with demo-trading keys)")
+        with self._lock() as ok:
+            if not ok:
+                return {"status": "busy"}
+            self.x.check()
+            now = self.now()
+            t, out = now - now % DAY, {}
+            for inst in self.cfg.insts:
+                sp, q, coin = self.spec(inst), self.x.ticker(inst), inst.split("-")[0]
+                qty = max(sp["min"], ceil_to(usdt / float(q["ask"]), sp["lot"]))
+                if float(qty * q["ask"]) > self.cfg.max_order_usdt:   # the day cap is the rule's: a drill never runs for real
+                    raise TradeError("drill size is above the per-order cap")
+                before = self.x.balances()[coin]["avail"]
+                left = self._work(inst, "buy", qty, t, (q["bid"] + q["ask"]) / 2, wait_s=wait_s)
+                got = floor_to(self.x.balances()[coin]["avail"] - before, sp["lot"])
+                unsold = got
+                if got >= sp["min"]:
+                    q = self.x.ticker(inst)
+                    unsold = self._work(inst, "sell", got, t, (q["bid"] + q["ask"]) / 2, wait_s=wait_s)
+                out[inst] = {"bought": str(qty - left), "unsold": str(unsold)}
+            self.L.event("info", "drill", json.dumps(out))
+            self._remember(self.snapshot())
+            return {"status": "ok"} | out
+
     # ── reporting ────────────────────────────────────────────────────────
+    def tally(self) -> dict:
+        """Counts for the stage reviews: orders by kind, side and final state; problems by kind."""
+        orders = [dict(r) for r in self.L.db.execute(
+            "SELECT kind, side, state, CAST(fill_sz AS REAL) > 0 AS filled, CAST(fill_sz AS REAL) < CAST(sz AS REAL) AS short, "
+            "COUNT(*) AS n FROM orders GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3")]
+        events = {f"{r['level']}:{r['kind']}": r["n"] for r in self.L.db.execute(
+            "SELECT level, kind, COUNT(*) AS n FROM events WHERE level IN ('crit','warn') GROUP BY 1, 2 ORDER BY 1, 2")}
+        return {"orders": sum(o["n"] for o in orders),
+                "filled_in_full": sum(o["n"] for o in orders if o["filled"] and not o["short"]),
+                "filled_in_part": sum(o["n"] for o in orders if o["filled"] and o["short"]),
+                "cancelled_unfilled": sum(o["n"] for o in orders if not o["filled"] and o["state"] != "void"),
+                "never_reached_exchange": sum(o["n"] for o in orders if o["state"] == "void"),
+                "by_kind_side_state": [f"{o['kind']} {o['side']} {o['state']}: {o['n']}" for o in orders],
+                "problems": events}
+
     def fills(self) -> pd.DataFrame:
         """One row per order that filled, with its all-in cost against the decision-time mid in bp."""
-        rows = []
-        for o in self.L.orders("CAST(fill_sz AS REAL) > 0"):
-            fill, px, mid = float(o["fill_sz"]), float(o["avg_px"]), float(o["decision_mid"])
-            sign = 1 if o["side"] == "buy" else -1
-            fee = -float(o["fee"]) * (px if o["fee_ccy"] == o["inst"].split("-")[0] else 1.0)
-            rows.append({"cl_id": o["cl_id"], "inst": o["inst"], "side": o["side"], "kind": o["kind"],
-                         "notional": fill * px, "slip_bp": sign * (px / mid - 1) * 1e4, "fee_bp": fee / (fill * px) * 1e4})
-        df = pd.DataFrame(rows)
-        if len(df):
-            df["cost_bp"] = df["slip_bp"] + df["fee_bp"]
-        return df
+        return pd.DataFrame(fill_costs(self.L.orders("CAST(fill_sz AS REAL) > 0")))
 
 
 def okx_closes(cfg: RealConfig):

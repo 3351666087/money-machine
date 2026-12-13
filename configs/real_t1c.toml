@@ -1,0 +1,23 @@
+# Real-money trend account T1c (OKX spot, BTC-USDT and ETH-USDT).
+# Rules: research/2026-12-13_趋势策略上真钱评审规则.md
+# No secrets here. Keys go in .env on the server: MM_REAL_API_KEY, MM_REAL_SECRET_KEY, MM_REAL_PASSPHRASE
+# (and MM_REAL_DEMO=1 while testing against OKX demo trading).
+
+name = "T1c"
+root = "runs/real/t1c"
+
+# Caps in USDT. Set them to fit the money in the sub-account: one trade moves at most half of it,
+# so "max_order_usdt" a little above half the account is enough. Anything above is refused and alerted.
+max_order_usdt = 60.0
+max_day_usdt = 250.0
+
+maker_wait_s = 600      # quote post-only at the touch for up to 10 minutes
+reprice_s = 60
+taker_cap_bp = 20       # then IOC limit orders at most 20 bp through the quote
+max_delay_h = 6         # a decision later than 06:00 UTC is recorded as missed, positions unchanged
+dd_stop = 0.35          # NAV 35% below its peak: sell everything and halt
+dust_usdt = 2.0
+
+[signal_inst]           # traded spot pair = the perp whose daily close the rule reads (same signal as paper T1b)
+"BTC-USDT" = "BTC-USDT-SWAP"
+"ETH-USDT" = "ETH-USDT-SWAP"

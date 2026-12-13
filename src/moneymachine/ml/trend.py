@@ -291,6 +291,35 @@ def run_trials(names: list[str] | None = None) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+SPOT_FEE = 0.001                         # OKX spot taker, regular tier
+
+
+def run_t1c() -> dict:
+    """T1c (registered 2026-12-13, research/2026-12-13_趋势策略上真钱评审规则.md §3): T1b's rule and
+    parameters unchanged, traded on spot — taker 0.10%, no funding. Same positions as T1b; only the
+    cost lines differ. Recorded for bookkeeping (trial 77); it has no parameter of its own."""
+    from dataclasses import asdict
+
+    from moneymachine.ml.registry import Registry
+
+    global FEE
+    inp, start, bench = _setup("t1")
+    fee0, FEE = FEE, SPOT_FEE
+    try:
+        res = backtest(inp, long_only=True, start=start, funding=False)
+    finally:
+        FEE = fee0
+    m = metrics(res, bench)
+    name = "T1c:btc_eth_long_flat_spot"
+    cfg = {"name": name, "strategy": "trend", "universe": "t1", "long_only": True, "instrument": "spot",
+           "lookbacks": LOOKBACKS, "vol_target": VOL_TARGET, "band": BAND, "costs": asdict(CostModel()),
+           "fee": SPOT_FEE, "slippage": SLIP, "funding": False}
+    Registry().record(FAMILY, name, cfg, m, res["daily"]["net"])
+    log.info("[%s] %s: Sharpe %.2f | ann %.1f%% | maxDD %.1f%%", FAMILY, name, m["sharpe"], m["ann_return"] * 100,
+             m["max_dd"] * 100)
+    return m
+
+
 def gate() -> str:
     from moneymachine.ml.registry import Registry
     from moneymachine.ml.stats import deflated_sharpe

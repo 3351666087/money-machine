@@ -104,7 +104,9 @@ COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --exclude '__pycache__' --e
 if [[ ${WITH_ENV} == 1 ]]; then
   [[ -f .env ]] || { echo "本地没有 .env"; exit 1; }
   echo "==> 上传 .env（权限 600，仅 mm 可读）"
-  "${SSH[@]}" "${HOST}" 'cat > /opt/money-machine/app/.env && chmod 600 /opt/money-machine/app/.env' < .env
+  # 趋势账户的 OKX 密钥（MM_REAL_*）只存在服务器上：保留服务器上的这几行，本地的不上传
+  grep -v '^MM_REAL_' .env | "${SSH[@]}" "${HOST}" 'umask 077; F=/opt/money-machine/app/.env
+    { cat; grep "^MM_REAL_" "$F" 2>/dev/null || true; } > "$F.new" && chmod 600 "$F.new" && mv "$F.new" "$F"'
 fi
 "${SSH[@]}" "${HOST}" 'chown -R mm:mm /opt/money-machine'
 

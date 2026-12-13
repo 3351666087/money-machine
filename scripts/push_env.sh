@@ -12,7 +12,9 @@ cd "$(dirname "$0")/.."
 [[ -f .env ]] || { echo "no local .env"; exit 1; }
 APP=/opt/money-machine/app
 echo "==> uploading .env (mode 600, owner mm)"
-"${SSH[@]}" "${HOST}" "umask 077 && cat > ${APP}/.env && chown mm:mm ${APP}/.env && chmod 600 ${APP}/.env" < .env
+# the trend account's OKX keys (MM_REAL_*) exist only on the server: keep those lines, never send local ones
+grep -v '^MM_REAL_' .env | "${SSH[@]}" "${HOST}" "umask 077 && { cat; grep '^MM_REAL_' ${APP}/.env 2>/dev/null || true; } > ${APP}/.env.new \
+  && chown mm:mm ${APP}/.env.new && chmod 600 ${APP}/.env.new && mv ${APP}/.env.new ${APP}/.env"
 echo "==> uploading src/moneymachine/monitor.py"
 "${SSH[@]}" "${HOST}" "cat > ${APP}/src/moneymachine/monitor.py && chown mm:mm ${APP}/src/moneymachine/monitor.py" \
   < src/moneymachine/monitor.py

@@ -709,7 +709,7 @@ def run() -> dict:
         w, logs = weights_llm(d, sl, model, start=cfg["start"], max_tokens=cfg["max_tokens"])
         r = composite(sl, w, lend).loc[lambda x: x.index >= cfg["start"]]
         c2 = series["C2"]
-        diff = (r - c2).loc[r.index >= LLM_START]
+        diff = (r - c2.reindex(r.index)).loc[lambda x: x.index >= LLM_START]
         from moneymachine.ml.exam import newey_west_t
         res["llm"][model] = {
             "probe": {k: v for k, v in probe.items() if k != "table"},
@@ -737,7 +737,8 @@ def run() -> dict:
                    {k: v for k, v in m.items() if not isinstance(v, dict)} | {"by_year": m["by_year"]}, series[c])
     for model in LLM_MODELS:
         m = res["llm"][model]["full"]
-        reg.record(FAMILY, f"C3:{model}", {"composite": "C3", "model": model, "start": START, "end": END},
+        reg.record(FAMILY, f"C3:{model}", {"composite": "C3", "model": model, "start": LLM_RUNS[model]["start"],
+                                           "end": END, "max_tokens": LLM_RUNS[model]["max_tokens"]},
                    {k: v for k, v in m.items() if not isinstance(v, dict)} | {"by_year": m["by_year"]}, series[f"C3_{model}"])
     return res
 

@@ -680,6 +680,41 @@ def test_missed_decision_is_not_reported_recovered_at_midnight(tmp_path):
     lg.close()
 
 
+def test_delisted_candidates_alert_once_each_and_say_what_to_do(tmp_path):
+    import json
+
+    from moneymachine.monitor import DAY, run_once
+
+    lg, probe = _monitor_env(tmp_path)
+    now = 1_793_000_000_000 - 1_793_000_000_000 % DAY + 9 * 3_600_000    # 09:00 UTC
+    st = tmp_path / "m.json"
+    got = []
+    kw = dict(probe=probe, sender=lambda t, x: got.append(x) or ["email"], summary_after_min=24 * 60)
+
+    def run(delisted, at):                 # ``delisted``: what the hourly OKX check stored (not run under a probe)
+        state = json.loads(st.read_text()) if st.exists() else {"open": {}, "last_run": at - 300_000}
+        st.write_text(json.dumps({**state, "delisted": delisted, "candidates_n": 183}))
+        got.clear()
+        run_once(tmp_path / "v2.sqlite", st, now_ms=at, **kw)
+        return "\n".join(got)
+
+    text = run(["PNUT-USDT-SWAP"], now)
+    assert "PNUT-USDT-SWAP 已在 OKX 下架" in text and "drop-candidate PNUT-USDT-SWAP" in text
+    assert "启动失败" not in text                                 # start-up drops such a symbol (2026-12-12)
+    assert run(["PNUT-USDT-SWAP"], now + 300_000) == ""           # still in the file: not sent again
+    text = run(["PNUT-USDT-SWAP", "XYZ-USDT-SWAP"], now + 3_600_000)
+    assert "XYZ-USDT-SWAP" in text and "PNUT" not in text         # the first one does not hide a second delisting
+    assert run(["XYZ-USDT-SWAP"], now + 2 * 3_600_000) == ""      # PNUT was removed from the file
+    state = json.loads(st.read_text())
+    assert any("已恢复：候选币 PNUT-USDT-SWAP" in x for x in state["digest"])
+    assert list(state["open"]) == ["candidates:delisted:XYZ-USDT-SWAP"]
+    # more missing than start-up tolerates (max(2, 183 // 10) = 18): one alert, and now a restart does fail
+    text = run([f"C{i}-USDT-SWAP" for i in range(19)], now + 3 * 3_600_000)
+    assert "19 个合约" in text and "启动失败" in text and "drop-candidate" not in text
+    assert list(json.loads(st.read_text())["open"]) == ["candidates:missing"]
+    lg.close()
+
+
 def test_daily_summary_lists_today_per_arm(tmp_path):
     import time as _t
 

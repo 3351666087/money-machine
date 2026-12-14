@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 管理服务器上的刷钱机模拟盘。用法：
 #   scripts/server.sh root@服务器IP status|check|report|logs|restart|stop|start|pull|collect-status [v2|v1]
+#   scripts/server.sh root@服务器IP drop-candidate 合约名 [合约名...]   # 从候选币名单里删掉已下架的合约
 set -euo pipefail
 HOST="${1:-}"; CMD="${2:-status}"; RUN="${3:-v2}"
 if [[ -z "${HOST}" ]]; then
@@ -67,6 +68,19 @@ print(f"== 成交 {n} 笔，手续费合计 {fees:,.2f}")
 for s, sym, side, q, px, fee, ts in db.execute("SELECT strategy, symbol, side, qty, price, fee, ts FROM fills WHERE run_id=? ORDER BY ts DESC LIMIT 6", (run_id,)):
     print(f"  {fmt(ts)} {s} {side} {q:g} {sym.replace('-USDT-SWAP','')} @ {px:g} 费 {fee:.2f}")
 PY
+    ;;
+  drop-candidate)
+    # 从服务器的候选币名单里删掉 OKX 已下架的合约（先向 OKX 核实，先备份；见 scripts/drop_candidate.sh）。
+    # 不重启任何服务：模拟盘只在启动时读名单，监控每小时读一次。
+    shift 2
+    if [[ $# -lt 1 ]]; then
+      echo "用法: scripts/server.sh root@服务器IP drop-candidate 合约名 [合约名...]   例如 PNUT-USDT-SWAP" >&2
+      exit 1
+    fi
+    for sym in "$@"; do   # 名字会拼进远程命令，只放行合约名
+      [[ "${sym}" =~ ^[A-Z0-9]+-USDT-SWAP$ ]] || { echo "不是 OKX USDT 永续合约的名字: ${sym}" >&2; exit 1; }
+    done
+    ssh "${HOST}" "su -s /bin/bash mm -c 'cd /opt/money-machine/app && bash -s -- $*'" < scripts/drop_candidate.sh
     ;;
   collect-status)
     ssh "${HOST}" "systemctl --no-pager --lines=0 status money-machine-collect | head -4; ls -la /opt/money-machine/app/store/ml/collect | tail -3"

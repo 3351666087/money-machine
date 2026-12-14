@@ -3,6 +3,9 @@ process, hold back portfolio decisions, or leave positions frozen at a price tha
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -169,3 +172,116 @@ def test_paper_resume_with_delisted_symbol_starts_and_settles(tmp_path, monkeypa
     msg = lg.db.execute("SELECT message FROM events WHERE kind='delisted'").fetchone()[0]
     assert "start-up" in msg and "'pf': -200" in msg
     lg.close()
+
+
+@pytest.mark.parametrize("missing", [3, 4])  # 32 configured symbols: start-up goes on without max(2, 32 // 10) = 3
+def test_monitor_knows_how_many_missing_symbols_start_up_accepts(tmp_path, monkeypatch, missing):
+    from moneymachine.monitor import startup_refuses
+
+    monkeypatch.chdir(tmp_path)
+    cfg = make_cfg(tmp_path)
+    lg = Ledger(cfg.db_path, "run1")
+    lg.start_run("t", "paper", "")
+    eng, _ = engine_with_dead_position(cfg, lg)
+    eng.strategies.pop()
+    lg.save_state(T0 + DAY, eng.to_state())
+    lg.close()
+    extra = [f"C{i:02d}-USDT-SWAP" for i in range(29)]
+    cfg.symbols = [SYM, ETH, DEAD, *extra]
+    gone = {DEAD, *extra[:missing - 1]}
+
+    class Rest:
+        def instruments(self, kind):
+            return {SYM: INST[SYM], ETH: INST[ETH],
+                    **{s: Instrument(s, 1, 1, 1, 0.01) for s in extra if s not in gone}}
+
+        def funding_recent(self, inst, since):
+            return []
+
+    async def no_run(self):
+        self.save_state(force=True)
+
+    monkeypatch.setattr(live, "OkxRest", Rest)
+    monkeypatch.setattr(live.LiveRunner, "run", no_run)
+    refuses = startup_refuses(missing, len(cfg.symbols))
+    assert refuses == (missing == 4)
+    if refuses:
+        with pytest.raises(ValueError, match="not starting"):
+            asyncio.run(live.run_paper(cfg, resume_run="run1"))
+    else:
+        asyncio.run(live.run_paper(cfg, resume_run="run1"))
+
+
+# ── scripts/drop_candidate.sh: the only way a symbol leaves store/ml/candidates.txt ──────────────
+SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+LIMITED, DOWN = "LIMITED-USDT-SWAP", "DOWN-USDT-SWAP"
+FAKE_CURL = f"""#!/bin/sh
+for a in "$@"; do url="$a"; done
+case "$url" in
+  *instId={DEAD}) echo '{{"code":"51001","data":[],"msg":"Instrument ID does not exist."}}' ;;
+  *instId={LIMITED}) echo '{{"code":"50011","data":[],"msg":"Too Many Requests"}}' ;;
+  *instId={DOWN}) echo "curl: (28) timed out" >&2; exit 28 ;;
+  *instId=*) echo '{{"code":"0","data":[{{"alias":"","instId":"'"${{url##*instId=}}"'","state":"live"}}],"msg":""}}' ;;
+esac
+"""
+
+
+def _on_path(tmp_path, name: str, text: str) -> dict:
+    """Environment in which ``name`` is the given stand-in program (no network, no ssh)."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / name).write_text(text)
+    (bin_dir / name).chmod(0o755)
+    return {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "HOME": str(tmp_path)}
+
+
+def _drop(tmp_path, *symbols):
+    names = tmp_path / "candidates.txt"
+    names.write_text("".join(f"{s}\n" for s in (SYM, LIMITED, DOWN, DEAD, ETH)))
+    env = {**_on_path(tmp_path, "curl", FAKE_CURL), "MM_CANDIDATES": str(names)}
+    r = subprocess.run(["bash", str(SCRIPTS / "drop_candidate.sh"), *symbols], env=env, capture_output=True,
+                       text=True, timeout=60)
+    return r, names.read_text().split(), sorted(tmp_path.glob("candidates.txt.bak-*"))
+
+
+def test_drop_candidate_removes_a_delisted_contract_and_keeps_a_backup(tmp_path):
+    r, left, backups = _drop(tmp_path, DEAD)
+    assert r.returncode == 0, r.stderr
+    assert left == [SYM, LIMITED, DOWN, ETH]                       # order kept, nothing else touched
+    assert [b.read_text().split() for b in backups] == [[SYM, LIMITED, DOWN, DEAD, ETH]]
+    assert "5 → 4" in r.stdout and DEAD in r.stdout
+    assert not list(tmp_path.glob("candidates.txt.new*"))
+
+
+@pytest.mark.parametrize("symbols, code", [
+    ((ETH,), 3),                    # still trading: removing it would change what the arms can trade
+    ((DEAD, ETH), 3),               # one bad name stops the whole call
+    ((LIMITED,), 2),                # OKX answered something else than "does not exist"
+    ((DOWN,), 2),                   # OKX unreachable
+    (("BTC-USDT",), 1), (("btc-usdt-swap",), 1), (("X-USDT-SWAP; reboot",), 1), ((), 1),
+])
+def test_drop_candidate_refuses_and_leaves_the_list_alone(tmp_path, symbols, code):
+    r, left, backups = _drop(tmp_path, *symbols)
+    assert r.returncode == code, r.stdout + r.stderr
+    assert left == [SYM, LIMITED, DOWN, DEAD, ETH] and backups == []
+
+
+def test_drop_candidate_skips_a_name_that_is_not_in_the_list(tmp_path):
+    r, left, backups = _drop(tmp_path, "GONE-USDT-SWAP")
+    assert r.returncode == 0 and "跳过" in r.stdout
+    assert left == [SYM, LIMITED, DOWN, DEAD, ETH] and backups == []
+
+
+def test_server_sh_sends_the_script_and_only_contract_names(tmp_path):
+    env = _on_path(tmp_path, "ssh", '#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/args"\ncat > "$HOME/stdin"\n')
+    server = ["bash", str(SCRIPTS / "server.sh"), "root@host", "drop-candidate"]
+    r = subprocess.run([*server, DEAD, "RVN-USDT-SWAP"], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    host, remote = (tmp_path / "args").read_text().splitlines()
+    assert host == "root@host"
+    assert remote == f"su -s /bin/bash mm -c 'cd /opt/money-machine/app && bash -s -- {DEAD} RVN-USDT-SWAP'"
+    assert (tmp_path / "stdin").read_text() == (SCRIPTS / "drop_candidate.sh").read_text()
+    (tmp_path / "args").unlink()
+    for bad in (["X-USDT-SWAP'; reboot; '"], ["$(reboot)-USDT-SWAP"], []):
+        r = subprocess.run([*server, *bad], env=env, capture_output=True, text=True, timeout=60)
+        assert r.returncode == 1 and not (tmp_path / "args").exists()      # ssh was never called

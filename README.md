@@ -54,12 +54,15 @@ scripts/server.sh root@服务器IP status          # 运行状态 + 最新权益
 scripts/server.sh root@服务器IP report          # 各策略表现 + 放行检查
 scripts/server.sh root@服务器IP logs            # 实时日志
 scripts/server.sh root@服务器IP pull            # 账本拉回本地 runs/server_v1.sqlite
+scripts/server.sh root@服务器IP drop-candidate PNUT-USDT-SWAP   # 候选币在 OKX 下架后，从服务器的名单里删掉它
 uv run mm report --db runs/server_v1.sqlite     # 本地查看拉回的账本
 ```
 
 部署脚本只会新增：系统用户 `mm`、目录 `/opt/money-machine`（自带 uv 和 Python，不动系统 Python），以及几个 systemd 服务：`money-machine-paper`（模拟盘，内存上限 1.8G）、`money-machine-collect`（盘口和持仓量采集）、`money-machine-execlab`（影子挂单观察，不下单），外加每 5 分钟运行一次的监控 `money-machine-monitor.timer`。所有服务都设了内存和 CPU 上限、低优先级，崩溃后自动续跑。**不开放任何端口**，只主动连接交易所的公开接口。部署前会检查服务器能否访问 OKX、时钟是否准确，以及用户名和服务名有没有冲突。
 
 同一个账本只允许一个模拟盘进程写入（有文件锁），避免两个进程同时写坏状态。
+
+候选币在 OKX 下架时，监控会发告警。模拟盘自己会停用这个合约（有持仓按最后价格了结），不需要重启；之后用上面的 `drop-candidate` 把它从名单 `store/ml/candidates.txt` 里删掉，本机的名单用 `scripts/drop_candidate.sh 合约名`。脚本只删 OKX 确认已不存在的合约。做法和原因见 [PNUT 合约下架处理记录](research/2026-12-14_PNUT合约下架处理记录.md)。
 
 ## 它怎么工作
 

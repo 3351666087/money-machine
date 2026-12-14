@@ -14,6 +14,7 @@ Checks (each yields an alert key, so the same problem is not re-sent every run):
   - service memory vs its MemoryMax, free disk
   - drawdown of each strategy from its peak
   - forward-collector files still growing
+  - candidates OKX no longer lists (hourly)
   - the trend account on OKX spot (demo or real money), when installed: problems its own ledger recorded,
     runs that stopped coming, a halt. Its lines and a funding-rate watch line go into the daily report
 
@@ -54,6 +55,7 @@ NAMES = {"ML_v2": "机器学习策略", "S0_hold_btc": "买入持有BTC", "P0_pl
          "T1b_trend": "趋势跟踪 BTC+ETH"}
 PORTFOLIO_IDS = ("ML_v2", "P0_placebo", "A1a_smoothed", "P2_placebo_smoothed", "B1b_concentrated",
                  "P1_placebo_concentrated", "T1b_trend")
+CANDIDATES = Path("store/ml/candidates.txt")  # the paper config's symbols_file, relative to the app
 
 
 @dataclass(frozen=True)
@@ -340,11 +342,10 @@ def run_once(db_path: Path, state_path: Path, *, collect_dir: Path | None = None
         line = okx_line()
         state["okx_alert"] = line if line and ("查询失败" in line or "read_only" not in line) else None
         state["delisted"] = delisted_candidates()
+        state["candidates_n"] = len(_candidates())
     if state.get("okx_alert"):
         alerts.append(Alert("okx:api", "warn", state["okx_alert"]))
-    if state.get("delisted"):
-        alerts.append(Alert("candidates:delisted", "crit", f"候选币已下架：{', '.join(state['delisted'][:8])}。"
-                            "模拟盘下次重启会启动失败，重启前要先处理"))
+    alerts += candidate_alerts(state.get("delisted") or [], state.get("candidates_n") or 0)
     current = {a.key: a for a in alerts}
     day = time.strftime("%Y-%m-%d", time.gmtime(now_ms / 1000))
     stamp = time.strftime("%m-%d %H:%M", time.gmtime(now_ms / 1000))
@@ -418,9 +419,16 @@ def _load_state(path: Path, now_ms: int) -> dict:
         return empty
 
 
-def delisted_candidates(path: Path = Path("store/ml/candidates.txt")) -> list[str]:
-    """Candidates OKX no longer lists: the paper process refuses to start with those in its symbol list."""
-    if not path.exists():
+def _candidates(path: Path = CANDIDATES) -> list[str]:
+    return [ln.strip() for ln in path.read_text().splitlines() if ln.strip()] if path.exists() else []
+
+
+def delisted_candidates(path: Path = CANDIDATES) -> list[str]:
+    """Candidates OKX no longer lists. The paper process stops using such a symbol by itself (while
+    running and at start-up, see live.run_paper), but the line stays in the file until someone removes
+    it: scripts/drop_candidate.sh."""
+    wanted = _candidates(path)
+    if not wanted:
         return []
     try:
         from moneymachine.market.okx_rest import OkxRest
@@ -429,5 +437,25 @@ def delisted_candidates(path: Path = Path("store/ml/candidates.txt")) -> list[st
     except Exception as e:  # noqa: BLE001
         log.warning("instrument list unavailable: %s", e)
         return []
-    wanted = [line.strip() for line in path.read_text().splitlines() if line.strip()]
     return [c for c in wanted if listed and c not in listed]
+
+
+def startup_refuses(missing: int, wanted: int) -> bool:
+    """The rule in live.run_paper: the paper process starts without up to max(2, 10%) of its symbols
+    (it drops them and settles their positions) and refuses beyond that, taking OKX's instrument list
+    for incomplete. Repeated here because this module is also uploaded on its own (scripts/push_env.sh,
+    scripts/install_real.sh); tests/test_delisting.py holds the two together."""
+    return missing > max(2, wanted // 10)
+
+
+def candidate_alerts(delisted: list[str], wanted: int) -> list[Alert]:
+    """One alert per delisted candidate, so one left in the file does not hide the next delisting."""
+    if startup_refuses(len(delisted), wanted):
+        return [Alert("candidates:missing", "crit",
+                      f"候选名单里有 {len(delisted)} 个合约不在 OKX 的合约列表里（{', '.join(delisted[:5])} 等），"
+                      f"超过模拟盘启动时能容忍的 {max(2, wanted // 10)} 个：现在重启会启动失败。"
+                      "也可能是 OKX 返回的合约列表不完整，先核实，不要急着删名单")]
+    return [Alert(f"candidates:delisted:{s}", "crit",
+                  f"候选币 {s} 已在 OKX 下架。模拟盘会自己停用它（有持仓按最后价格了结），重启不受影响。"
+                  f"请把它从候选名单里删掉：scripts/server.sh root@服务器IP drop-candidate {s}")
+            for s in delisted]

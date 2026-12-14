@@ -7,8 +7,8 @@
 #   scripts/install_real.sh root@服务器IP --disable  # 关掉定时器
 #
 # 规则见 research/2026-12-13_趋势策略上真钱评审规则.md。
-# 密钥不经过这个脚本：请自己登录服务器，把 MM_REAL_API_KEY / MM_REAL_SECRET_KEY / MM_REAL_PASSPHRASE
-# （模拟交易环境再加 MM_REAL_DEMO=1）写进 /opt/money-machine/app/.env。
+# 密钥不经过这个脚本：用 scripts/set_real_keys.sh 写进服务器的 /opt/money-machine/app/.env
+# （MM_REAL_API_KEY / MM_REAL_SECRET_KEY / MM_REAL_PASSPHRASE，模拟交易环境再加 MM_REAL_DEMO=1）。本脚本重复运行不会动这几行。
 # 不重启模拟盘。除了 realtrade 的代码和配置，还会更新监控用的 monitor.py 和 cli.py：
 # 监控每 5 分钟启动一个新进程，下一次运行就用上新代码，开始检查这个账户，并在日报里加上它和资金费观察。
 # 真钱账户的账本和行情在 /opt/money-machine/app/runs/real/t1c。
@@ -87,8 +87,7 @@ systemctl is-enabled money-machine-real.timer 2>/dev/null || true
 REMOTE
 
 echo
-echo "下一步（都在服务器上，由你自己操作）："
-echo "  1. 把密钥写进 ${APP}/.env（模拟交易环境加一行 MM_REAL_DEMO=1）"
-echo "  2. 检查密钥和账户：  cd ${APP} && runuser -u mm -- .venv/bin/python -m moneymachine.realtrade check"
-echo "  3. 模拟交易环境的演练（阶段 0）：  scripts/real_stage0.sh ${HOST}"
-echo "  4. 确认无误后打开定时器：  scripts/install_real.sh ${HOST} --enable"
+echo "下一步（都在本机终端运行）："
+echo "  1. 写入密钥：  scripts/set_real_keys.sh ${HOST} --demo   （三个值自己输入，不显示；写完会检查一次密钥和账户。已写过就跳过）"
+echo "  2. 模拟交易环境的演练（阶段 0）：  scripts/real_stage0.sh ${HOST}"
+echo "  3. 确认无误后打开定时器：  scripts/install_real.sh ${HOST} --enable"

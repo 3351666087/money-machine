@@ -15,7 +15,10 @@ import logging
 import time
 from decimal import Decimal
 
+import httpx
+
 from moneymachine.config import load_env_file
+from moneymachine.realtrade.exchange import TradeError
 from moneymachine.realtrade.trader import DAY, RealConfig, Trader, okx_closes
 
 
@@ -77,8 +80,12 @@ def main(argv: list[str] | None = None) -> int:
                   f"  ({trade}; minimum order {float(sp['min'] * snap.mid[i]):.2f} USDT)")
         return 0
     if a.cmd == "check":
-        print(json.dumps(exch.check(), indent=1))
-        print(json.dumps({c: str(v["total"]) for c, v in exch.balances().items()}, indent=1))
+        try:
+            print(json.dumps(exch.check(), indent=1))
+            print(json.dumps({c: str(v["total"]) for c, v in exch.balances().items()}, indent=1))
+        except (TradeError, httpx.HTTPError) as e:        # one line the operator can act on, not a traceback
+            print(f"check failed: {type(e).__name__}: {e}")
+            return 1
         return 0
     if a.cmd == "run-once":
         print(tr.run_once())

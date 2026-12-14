@@ -562,6 +562,35 @@ def test_funding_watch_line_and_its_fixed_trigger():
     assert funding_line(now, broken) == "资金费观察：查询失败 — RuntimeError: boom"
 
 
+# ── the key is bound to an IPv4 address ──────────────────────────────────────────────────────────────
+def test_connections_start_from_ipv4_and_a_refusal_is_one_line_without_the_key(tmp_path, monkeypatch, capsys):
+    made = []
+
+    def refused(req: httpx.Request) -> httpx.Response:        # what OKX answered on 2026-12-14 to a call over IPv6
+        return httpx.Response(401, json={"code": "50110", "data": [],
+                                         "msg": "Your IP 2001:db8::1 is not included in your API key's KEYZZ IP whitelist."})
+
+    def transport(**kw):
+        made.append(kw)
+        return httpx.MockTransport(refused)
+
+    monkeypatch.setattr(httpx, "HTTPTransport", transport)
+    ex = OkxSpot("KEYZZ", "SECRETZZ", "PASSZZ", demo=True)     # no client handed in: the one the server uses
+    assert made == [{"local_address": "0.0.0.0"}]
+    with pytest.raises(TradeError, match="50110") as e:
+        ex.check()
+    assert "KEYZZ" not in str(e.value) and "<api key>" in str(e.value)
+
+    from moneymachine.realtrade.__main__ import main
+    for k, v in (("MM_REAL_API_KEY", "KEYZZ"), ("MM_REAL_SECRET_KEY", "SECRETZZ"), ("MM_REAL_PASSPHRASE", "PASSZZ"), ("MM_REAL_DEMO", "1")):
+        monkeypatch.setenv(k, v)
+    cfg = tmp_path / "t1c.toml"
+    cfg.write_text(open("configs/real_t1c.toml").read().replace('root = "runs/real/t1c"', f'root = "{tmp_path}/t1c"'))
+    assert main(["check", "--config", str(cfg)]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("check failed: TradeError: OKX error 50110") and "KEYZZ" not in out and "Traceback" not in out
+
+
 # ── busy exchange, and the demo-only drill ───────────────────────────────────────────────────────────
 def test_reads_are_asked_again_when_okx_is_busy_but_orders_are_never_resent():
     def busy_client(answers: list, seen: list, naps: list) -> OkxSpot:

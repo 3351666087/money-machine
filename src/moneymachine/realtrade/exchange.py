@@ -75,6 +75,12 @@ def _plain(x) -> str:
     return format(Decimal(str(x)).normalize(), "f")
 
 
+def ipv4_client() -> httpx.Client:
+    """The key is bound to the server's IPv4 address. A server that also has IPv6 reaches OKX over IPv6
+    by default and is refused (error 50110, seen 2026-12-14), so every connection starts from an IPv4 socket."""
+    return httpx.Client(timeout=15, transport=httpx.HTTPTransport(local_address="0.0.0.0"))
+
+
 class OkxSpot:
     def __init__(self, key: str | None = None, secret: str | None = None, passphrase: str | None = None,
                  demo: bool | None = None, http: httpx.Client | None = None, sleep=time.sleep):
@@ -86,7 +92,7 @@ class OkxSpot:
                                   ("MM_REAL_PASSPHRASE", self._pass)) if not v]
         if missing:
             raise TradeError(f"trading credentials missing in .env: {', '.join(missing)}")
-        self.http = http or httpx.Client(timeout=15)
+        self.http = http or ipv4_client()
         self._sleep = sleep
 
     def __repr__(self) -> str:  # never show credentials
@@ -126,7 +132,8 @@ class OkxSpot:
             if code != "0":
                 d0 = data[0] if data and isinstance(data[0], dict) else {}
                 scode = str(d0.get("sCode", ""))
-                raise TradeError(f"OKX error {code}/{scode}: {d0.get('sMsg') or j.get('msg')}", code, scode or code)
+                why = str(d0.get("sMsg") or j.get("msg")).replace(self._key, "<api key>")   # OKX may quote the key id
+                raise TradeError(f"OKX error {code}/{scode}: {why}", code, scode or code)
             return data
         raise TradeError("unreachable")       # the last attempt always returns or raises
 

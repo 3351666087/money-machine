@@ -80,7 +80,8 @@ def load() -> dict:
     lend = {}
     for c in ("USDT",) + COINS:
         L = pd.read_parquet(STORE / f"lending_{c}.parquet")
-        t = L["ts"].astype("int64") if np.issubdtype(L["ts"].dtype, np.integer) else L["ts"].astype("int64") // 10**6
+        ts = pd.to_datetime(L["ts"], unit="ms", utc=True) if pd.api.types.is_integer_dtype(L["ts"]) else pd.to_datetime(L["ts"], utc=True)
+        t = (ts - pd.Timestamp(0, tz="UTC")) // pd.Timedelta(milliseconds=1)
         L = L.assign(day=(t // DAY) * DAY)
         lend[c] = L.groupby("day")[["rate", "lendingRate"]].mean().reindex(days)
     return {"days": days, "px": px.rename(columns={PERP[c]: c for c in COINS}),
@@ -489,6 +490,10 @@ def stats(r: pd.Series) -> dict:
 # ── LLM allocator ────────────────────────────────────────────────────────
 DS_URL = "https://api.deepseek.com/chat/completions"
 LLM_MODELS = ("deepseek-flash", "deepseek-v4-pro")
+# Amendment 2026-12-14 (registration section 8): the pro model reasons past 6000 output tokens and is cut off
+# (61% of its first 69 answers unusable), so it gets 32000 tokens and runs only on the judged window.
+LLM_RUNS = {"deepseek-flash": {"start": START, "max_tokens": 6000},
+            "deepseek-v4-pro": {"start": LLM_START, "max_tokens": 32000}}
 CACHE = OUT / "llm_cache.jsonl"
 RULES = {
     "S1": "trend following on coin A and coin B, long or flat, volatility-targeted, spot",
@@ -549,10 +554,11 @@ def _cache_get(key: str) -> dict | None:
     return None
 
 
-def ask(model: str, state: dict, *, http: httpx.Client | None = None) -> dict:
-    """One decision. Cached on disk by (model, prompt). Never raises: failures come back with ok False."""
+def ask(model: str, state: dict, *, http: httpx.Client | None = None, max_tokens: int = 6000) -> dict:
+    """One decision. Cached on disk by (model, prompt, output limit). Never raises: failures come back with ok False."""
     prompt = json.dumps(state, separators=(",", ":"))
-    key = hashlib.sha256(f"{model}|{SYSTEM}|{prompt}".encode()).hexdigest()
+    tag = "" if max_tokens == 6000 else f"|max_tokens={max_tokens}"
+    key = hashlib.sha256(f"{model}|{SYSTEM}|{prompt}{tag}".encode()).hexdigest()
     hit = _cache_get(key)
     if hit is not None:
         return hit
@@ -560,14 +566,15 @@ def ask(model: str, state: dict, *, http: httpx.Client | None = None) -> dict:
     try:
         c = http or httpx.Client(timeout=300)
         r = c.post(DS_URL, headers={"Authorization": f"Bearer {os.environ['MM_DEEPSEEK_API_KEY']}"}, json={
-            "model": model, "temperature": 0, "max_tokens": 6000, "response_format": {"type": "json_object"},
+            "model": model, "temperature": 0, "max_tokens": max_tokens, "response_format": {"type": "json_object"},
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]})
         j = r.json()
         u = j.get("usage", {})
         rec["tokens"] = int(u.get("total_tokens", 0))
         rec["reasoning_tokens"] = int(u.get("completion_tokens_details", {}).get("reasoning_tokens", 0))
         rec["model_returned"] = j.get("model", "")
-        rec.update(parse_weights(j["choices"][0]["message"]["content"]))
+        rec["finish"] = j["choices"][0].get("finish_reason", "")
+        rec.update(parse_weights(j["choices"][0]["message"]["content"] or ""))
     except Exception as e:                       # noqa: BLE001 - every failure means "keep last week's weights"
         rec["error"] = f"{type(e).__name__}: {e}"[:300]
     OUT.mkdir(parents=True, exist_ok=True)
@@ -594,23 +601,25 @@ def parse_weights(text: str) -> dict:
         return {"ok": False, "error": f"unparsable: {type(e).__name__}"}
 
 
-def weights_llm(d: dict, sl: dict, model: str, *, start: int = START) -> tuple[pd.DataFrame, list[dict]]:
+def weights_llm(d: dict, sl: dict, model: str, *, start: int = START, max_tokens: int = 6000) -> tuple[pd.DataFrame, list[dict]]:
     idx = sl["S1"].index
     rb = idx[(idx >= start)][::WEEK]
     w = {n: 1 / len(SLEEVES) for n in SLEEVES}
     rows, logs = [], []
     with httpx.Client(timeout=300) as http:
         for t in rb:
-            rec = ask(model, llm_state(d, sl, int(t), w), http=http)
+            rec = ask(model, llm_state(d, sl, int(t), w), http=http, max_tokens=max_tokens)
             if rec.get("ok"):
                 w = rec["weights"]
             logs.append({"t": int(t), "ok": bool(rec.get("ok")), "weights": w, "reason": rec.get("reason", ""),
                          "error": rec.get("error", ""), "tokens": rec.get("tokens", 0)})
+            if len(logs) % 25 == 0:
+                log.info("%s: %d/%d decisions, %d failed", model, len(logs), len(rb), sum(not x["ok"] for x in logs))
             rows.append(pd.Series(w, name=int(t)))
     return pd.DataFrame(rows), logs
 
 
-def leakage_probe(model: str) -> dict:
+def leakage_probe(model: str, max_tokens: int = 8000) -> dict:
     """Ask for BTC month-end closes 2024-01 → 2026-11; compare with the OKX closes."""
     px = _wide("bars_1D", [PERP["BTC"]], "close", D.ROOT, DAY)[PERP["BTC"]]
     months = pd.period_range("2024-01", "2026-11", freq="M")
@@ -622,7 +631,7 @@ def leakage_probe(model: str) -> dict:
     q = ("For each month from 2024-01 to 2026-11, give the BTC/USD price at the end of the month (UTC). If you do "
          "not know a month, give null. JSON only: {\"YYYY-MM\": number or null, ...}")
     r = httpx.post(DS_URL, headers={"Authorization": f"Bearer {os.environ['MM_DEEPSEEK_API_KEY']}"}, timeout=300, json={
-        "model": model, "temperature": 0, "max_tokens": 8000, "response_format": {"type": "json_object"},
+        "model": model, "temperature": 0, "max_tokens": max_tokens, "response_format": {"type": "json_object"},
         "messages": [{"role": "user", "content": q}]}).json()
     from moneymachine.llm.client import extract_json
 
@@ -688,11 +697,17 @@ def run() -> dict:
             res["composites"][f"{c}_x{lev}"] = stats(composite(sl, w, lend, lev=lev, borrow=borrow))
     corr = pd.DataFrame({n: sl[n]["net"] for n in SLEEVE_FUNS}).corr().round(2)
     res["corr"] = corr.to_dict()
+    (OUT / "metrics_mechanical.json").write_text(json.dumps(res, ensure_ascii=False, indent=1, default=float))
+    log.info("mechanical part written; LLM part next")
     # LLM: leakage probe, then weekly weights for each model on the whole window; judged on LLM_START → END
     for model in LLM_MODELS:
-        probe = leakage_probe(model)
-        w, logs = weights_llm(d, sl, model)
-        r = composite(sl, w, lend)
+        cfg = LLM_RUNS[model]
+        try:
+            probe = leakage_probe(model, max_tokens=max(8000, cfg["max_tokens"]))
+        except Exception as e:                   # noqa: BLE001 - a failed probe is reported, not fatal
+            probe = {"model": model, "error": f"{type(e).__name__}: {e}"[:300], "table": []}
+        w, logs = weights_llm(d, sl, model, start=cfg["start"], max_tokens=cfg["max_tokens"])
+        r = composite(sl, w, lend).loc[lambda x: x.index >= cfg["start"]]
         c2 = series["C2"]
         diff = (r - c2).loc[r.index >= LLM_START]
         from moneymachine.ml.exam import newey_west_t

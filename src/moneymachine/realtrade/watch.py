@@ -61,28 +61,31 @@ def fill_costs(orders) -> list[dict]:
     return rows
 
 
-def problems(root: Path, *, now: float, since: float, enabled: bool, stale_min: float = STALE_MIN) -> list[tuple[str, str, str]]:
+def problems(root: Path, *, now: float, since: float, enabled: bool, stale_min: float = STALE_MIN,
+             name: str | None = None, key: str = "real", kinds: dict | None = None) -> list[tuple[str, str, str]]:
     """(key, level, message) for the monitor. ``enabled`` = the run timer is switched on; an account that is
-    installed but not switched on is silent."""
-    name = label()
+    installed but not switched on is silent. ``name`` / ``key`` / ``kinds``: another account's label, alert-key
+    prefix and event names (the combination trial, combo/watch.py); the defaults are this account's."""
+    name = name or label()
+    kinds = kinds or KINDS
     db = open_ro(root)
     if db is None:
-        return [("real:ledger", "crit", f"{name} 的定时器开着，但账本 {Path(root) / 'ledger.sqlite'} 不存在")] if enabled else []
+        return [(f"{key}:ledger", "crit", f"{name} 的定时器开着，但账本 {Path(root) / 'ledger.sqlite'} 不存在")] if enabled else []
     out = []
     try:
         for r in db.execute("SELECT kind, level, msg FROM events WHERE ts>? AND level IN ('crit','warn') ORDER BY id", (since,)):
             # numbers out of the key: the same failure with a new order id or amount is the same problem
             digest = hashlib.sha1(re.sub(r"\d+", "#", r["msg"]).encode()).hexdigest()[:12]
-            out.append((f"event:real:{r['kind']}:{digest}", r["level"],
-                        f"{name} {KINDS.get(r['kind'], r['kind'])}：{r['msg'][:200]}"))
+            out.append((f"event:{key}:{r['kind']}:{digest}", r["level"],
+                        f"{name} {kinds.get(r['kind'], r['kind'])}：{r['msg'][:200]}"))
         last = db.execute("SELECT MAX(ts) FROM equity").fetchone()[0]
         if enabled and (last is None or now - last > stale_min * 60):
             age = "还没有成功运行过" if last is None else f"已经 {(now - last) / 60:.0f} 分钟没有成功运行"
-            out.append(("real:stale", "crit", f"{name} {age}（正常每 5 分钟一次）"))
+            out.append((f"{key}:stale", "crit", f"{name} {age}（正常每 5 分钟一次）"))
         if _kv(db, "halted", False):
-            out.append(("real:halted", "warn", f"{name} 处于停机状态，不会下单。查清原因后用 resume 恢复"))
+            out.append((f"{key}:halted", "warn", f"{name} 处于停机状态，不会下单。查清原因后用 resume 恢复"))
         elif (Path(root) / "STOP").exists():
-            out.append(("real:halted", "warn", f"{name} 有 STOP 文件，不会下单。用 resume 恢复"))
+            out.append((f"{key}:halted", "warn", f"{name} 有 STOP 文件，不会下单。用 resume 恢复"))
     finally:
         db.close()
     return out

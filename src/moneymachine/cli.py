@@ -204,18 +204,18 @@ def cmd_execlab(args) -> None:
 
 
 def cmd_monitor(args) -> None:
-    from moneymachine.monitor import REAL_ROOT, daily_summary, funding_line, run_once, send
+    from moneymachine.monitor import COMBO_ROOT, REAL_ROOT, daily_summary, funding_line, run_once, send
 
     load_env_file()
     cfg = load_config(args.config)
     if args.summary:
-        send("【刷钱机日报】", daily_summary(cfg.db_path, real_root=REAL_ROOT, funding=funding_line))
+        send("【刷钱机日报】", daily_summary(cfg.db_path, real_root=REAL_ROOT, funding=funding_line, combo_root=COMBO_ROOT))
         return
     if args.test:
         print("sent via:", send("【刷钱机测试】", "监控通道工作正常。") or ["journal-only"])
         return
     print(run_once(cfg.db_path, cfg.db_path.parent / "monitor_state.json", collect_dir=Path("store/ml/collect"),
-                   real_root=REAL_ROOT, funding=funding_line))
+                   real_root=REAL_ROOT, funding=funding_line, combo_root=COMBO_ROOT))
 
 
 def cmd_ml_gate(args) -> None:

@@ -1,0 +1,19 @@
+# Combination forward trial on the OKX demo account (multi-currency margin, auto-borrow on, net position mode).
+# Rules (fixed, not in this file): research/2026-12-15_组合前向试验登记.md, coded in src/moneymachine/combo/rules.py:
+# 0.7 × long/short trend + 0.3 × funding carry, 35% drawdown stop, margin ratio 500% alert / 200% stop,
+# every order at most 25% of equity, four instruments only.
+# Demo trading only: the program refuses to run without MM_REAL_DEMO=1 (the systemd unit sets it).
+# No secrets here. It uses the demo key in the server's .env: MM_REAL_API_KEY, MM_REAL_SECRET_KEY, MM_REAL_PASSPHRASE.
+
+name = "CMB"            # client order id prefix (T1c uses "T1c": the two programs never touch each other's orders)
+root = "runs/real/combo"
+
+maker_wait_s = 240      # per leg: quote post-only at the touch for up to 4 minutes (split between a leg's pieces)
+reprice_s = 60
+taker_cap_bp = 20       # then IOC limit orders at most 20 bp through the quote
+taker_tries = 3
+max_delay_h = 6         # a decision later than 06:00 UTC is recorded as missed, positions unchanged
+dust_usdt = 20.0        # position differences smaller than this are not traded
+max_day_frac = 2.5      # sanity cap: refuse orders once a day's traded notional would pass 2.5 × equity
+flow_usdt = 50.0        # equity changes not explained by prices, fills and fees above max(50, 0.5% of E) = a transfer
+shadow_wait_h = 30      # wait up to 30 h after a day ends for its funding and lending-rate data

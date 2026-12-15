@@ -7,7 +7,8 @@ Safety properties (research/2026-12-13_趋势策略上真钱评审规则.md §5)
 - Order types: ``post_only`` and ``ioc`` limit orders only. Never a market order, so every order
   carries a price bound.
 - ``check()`` reads the key's permissions and the account mode and refuses to go on if the key can
-  withdraw, cannot trade, is not bound to an IP (live only), or the account is not in spot mode.
+  withdraw (live only; a demo key's withdraw permission is reported and ignored), cannot trade, is not
+  bound to an IP (live only), or the account is not in spot mode (demo also accepts acctLv 2 and 3).
 - Demo trading (``MM_REAL_DEMO=1``) sends ``x-simulated-trading: 1`` and needs demo keys.
 - Credentials come from the environment, separate from the read-only monitoring key:
   MM_REAL_API_KEY / MM_REAL_SECRET_KEY / MM_REAL_PASSPHRASE. They are never logged or printed.
@@ -94,6 +95,7 @@ class OkxSpot:
             raise TradeError(f"trading credentials missing in .env: {', '.join(missing)}")
         self.http = http or ipv4_client()
         self._sleep = sleep
+        self._acct_level = "1"                   # set by check(), which every run calls first
 
     def __repr__(self) -> str:  # never show credentials
         return f"OkxSpot(<credentials hidden>, demo={self.demo})"
@@ -142,16 +144,28 @@ class OkxSpot:
         """Refuse unsafe keys and account modes. Called at the start of every run."""
         cfg = self._request("GET", "/api/v5/account/config")[0]
         perm = str(cfg.get("perm", ""))
+        warnings = []
         if "withdraw" in perm:
-            raise TradeError("this key can withdraw: create a key with trade permission only")
+            # A demo-trading key works only in OKX's demo environment and cannot move real money, so there the
+            # permission is noted and ignored (the user's call, 2026-12-15). A live key that can withdraw is refused.
+            if not self.demo:
+                raise TradeError("this key can withdraw: create a key with trade permission only")
+            warnings.append("demo key has withdraw permission (ignored in demo; refused for live keys)")
         if "trade" not in perm:
             raise TradeError(f"this key has permission '{perm}': it cannot trade")
         level = str(cfg.get("acctLv", ""))
-        if level not in (("1", "2") if self.demo else ("1",)):
+        # demo: the account was switched to multi-currency margin (acctLv 3) on 2026-12-15 for the combination
+        # trial; there spot orders go out as cross (see place) and auto-borrow must stay off, so the trend account
+        # can still only spend what it has
+        if level not in (("1", "2", "3") if self.demo else ("1",)):
             raise TradeError(f"account mode acctLv={level}: the trend account needs spot mode (no margin, no derivatives)")
+        if level == "3" and cfg.get("autoLoan"):
+            raise TradeError("account auto-borrow is on: the trend account must not borrow")
+        self._acct_level = level
         if not self.demo and not cfg.get("ip"):
             raise TradeError("this key is not bound to an IP address: bind it to the server's IP")
-        return {"perm": perm, "acct_level": level, "ip_bound": bool(cfg.get("ip")), "demo": self.demo}
+        return {"perm": perm, "acct_level": level, "ip_bound": bool(cfg.get("ip")), "demo": self.demo,
+                "warnings": warnings}
 
     def balances(self) -> dict[str, dict[str, Decimal]]:
         """{'USDT': {'total', 'avail'}, 'BTC': …, 'ETH': …} in the trading account."""
@@ -191,6 +205,10 @@ class OkxSpot:
             raise ValueError(f"bad order: sz={sz} px={px} cl_id={cl_id}")
         body = {"instId": self._inst(inst), "tdMode": "cash", "side": side, "ordType": kind,
                 "sz": _plain(sz), "px": _plain(px), "clOrdId": cl_id}
+        if self.demo and self._acct_level == "3":
+            # multi-currency margin refuses cash spot orders (OKX answers 50013 "busy"); cross with the account's
+            # auto-borrow off (checked in check()) trades only the balance it has, like cash (tested 2026-12-15)
+            body.update({"tdMode": "cross", "ccy": "USDT"})
         try:
             self._request("POST", "/api/v5/trade/order", body=body)
         except TradeError as e:

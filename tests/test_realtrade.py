@@ -176,6 +176,14 @@ def test_client_refuses_unsafe_keys_and_account_modes():
         with pytest.raises(TradeError, match=word):
             client(bad, []).check()
     assert client({**good, "ip": "", "acctLv": "2"}, [], demo=True).check()["demo"] is True   # demo: no IP rule
+    assert client({**good, "acctLv": "3"}, [], demo=True).check()["acct_level"] == "3"       # demo: multi-currency margin ok
+    with pytest.raises(TradeError, match="spot mode"):
+        client({**good, "acctLv": "4"}, [], demo=True).check()
+    # demo keys cannot move real money: withdraw permission is reported, not refused; live still refuses
+    chk = client({**good, "perm": "read_only,withdraw,trade"}, [], demo=True).check()
+    assert chk["demo"] is True and "withdraw" in chk["warnings"][0]
+    with pytest.raises(TradeError, match="withdraw"):
+        client({**good, "perm": "read_only,withdraw,trade"}, [], demo=False).check()
 
 
 def test_client_can_only_trade_two_spot_pairs_with_bounded_orders():
@@ -202,6 +210,14 @@ def test_client_can_only_trade_two_spot_pairs_with_bounded_orders():
     assert seen[-1].headers["OK-ACCESS-SIGN"] and "x-simulated-trading" not in seen[-1].headers
     assert not any(s in repr(c) for s in ("KEYZZ", "SECRETZZ", "PASSZZ")) and "hidden" in repr(c)
     assert seen[-1].headers["OK-ACCESS-KEY"] == "KEYZZ" and "SECRETZZ" not in str(seen[-1].headers)
+    # demo account in multi-currency margin: spot orders go out as cross (cash is refused there), auto-borrow off
+    m_seen: list = []
+    m = client({"perm": "read_only,trade", "acctLv": "3", "autoLoan": False}, m_seen, demo=True)
+    m.check()
+    m.place("BTC-USDT", "buy", Decimal("0.00012"), Decimal("50000.1"), "post_only", "T1c2")
+    assert json.loads(m_seen[-1].content)["tdMode"] == "cross"
+    with pytest.raises(TradeError, match="auto-borrow"):
+        client({"perm": "read_only,trade", "acctLv": "3", "autoLoan": True}, [], demo=True).check()
     demo_seen: list = []
     d = client({}, demo_seen, demo=True)
     d.place("ETH-USDT", "sell", Decimal("0.01"), Decimal("2500"), "ioc", "T1c2")

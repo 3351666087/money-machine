@@ -214,7 +214,8 @@ class Trader:
                 raise
 
     def _run(self) -> str:
-        self.x.check()
+        for w in (self.x.check() or {}).get("warnings", []):
+            log.debug(w)                                 # journal only (DEBUG): not an alert, not every 5 minutes
         self._settle_open_orders()
         snap = self.snapshot()
         self._account(snap)

@@ -87,7 +87,8 @@ def funding_table(refresh: bool = False) -> pd.DataFrame:
     """Every settlement of every USDT-margined perp in the archive: inst, time (ms), rate."""
     cache = ROOT / "funding_all.parquet"
     files = sorted((ROOT / "swaprates").glob("allswap-fundingrates-*.zip"))
-    if cache.exists() and not refresh and cache.stat().st_mtime >= max(f.stat().st_mtime for f in files):
+    # a copy that carries only the cache (no raw archive) uses the cache
+    if cache.exists() and not refresh and cache.stat().st_mtime >= max((f.stat().st_mtime for f in files), default=0):
         return pd.read_parquet(cache)
     rows = []
     for f in files:

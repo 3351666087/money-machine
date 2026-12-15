@@ -70,3 +70,35 @@ def test_optcond_never_sells_when_conditions_fail(monkeypatch):
     assert (r["idle"] == 1.0).all() and r["net"].abs().max() == 0.0
     r2 = O.cond_short_put(d, use_trend=False, use_iv=False)
     assert (r2["idle"] < 1.0).any()
+
+
+def test_news_windows_split_at_cap_and_keep_day_order(tmp_path):
+    from moneymachine.ml import news as Nw
+
+    calls = []
+
+    def fake_query(a, b, http):
+        calls.append((a.strftime("%m%d"), b.strftime("%m%d")))
+        if len(calls) == 1:
+            return None                                                  # refused once
+        days = [d.strftime("%Y%m%d") for d in pd.date_range(a, b, freq="D")][::-1]
+        n = 300 if (b - a).days >= 3 else 2                              # a long window hits the cap
+        out = []
+        for d in days:
+            if d.endswith("03"):
+                continue                                                 # a day without articles
+            out += [{"day": d, "seendate": f"{d}T{h:02d}0000Z", "domain": "x", "title": f"{d}-{h}", "url": ""} for h in (20, 10)]
+        return (out * 100)[:300] if n == 300 else out
+
+    orig = Nw._query
+    Nw._query = fake_query
+    try:
+        df = Nw.fetch_windows("2025-01-01", "2025-01-06", days=6, path=tmp_path / "n.parquet", sleep=lambda s: None, http=object())
+    finally:
+        Nw._query = orig
+    assert calls[0] == calls[1] == ("0101", "0106")                      # retried after the refusal, then split
+    assert ("0101", "0103") in calls and ("0104", "0106") in calls
+    assert sorted(df["day"].unique()) == ["20250101", "20250102", "20250104", "20250105", "20250106"]
+    assert list(df[df["day"] == "20250102"]["title"]) == ["20250102-20", "20250102-10"]   # newest first
+    import json as _j
+    assert "20250103" in _j.loads((tmp_path / "n.empty.json").read_text())

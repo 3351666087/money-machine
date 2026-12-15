@@ -255,7 +255,17 @@ def run() -> dict:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    if (sys.argv[1] if len(sys.argv) > 1 else "") == "run":
+    if (sys.argv[1] if len(sys.argv) > 1 else "") == "prefill" and len(sys.argv) > 2 and sys.argv[2] == "L0_numbers":
+        # the numbers-only arm never sees news: its answers go into the cache now and 'run' replays them unchanged
+        from moneymachine.config import load_env_file
+
+        load_env_file()
+        if balance_cny() < MIN_BALANCE_CNY:
+            raise SystemExit("DeepSeek balance too low")
+        with httpx.Client(timeout=300) as http:
+            _, logs = run_arm(M.load(), "L0_numbers", None, http, _cache())
+        print(len(logs), "decisions,", sum(not x["ok"] for x in logs), "failed")
+    elif (sys.argv[1] if len(sys.argv) > 1 else "") == "run":
         out = run()
         print(json.dumps({a: {k: out["arms"][a].get(k) for k in ("ann", "sharpe", "nw_t", "max_dd", "vs_trend_t", "passed")}
                           for a in ARMS} | {"news_value_t": out["news_value_t"]}, indent=1, default=float))

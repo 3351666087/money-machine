@@ -5,6 +5,13 @@ One query per UTC day, English, limited to crypto and financial outlets. GDELT a
 to a parquet file so an interrupted fetch resumes where it stopped.
 
     python -m moneymachine.ml.news fetch 2025-03-25 2026-12-12
+    python -m moneymachine.ml.news fetch-windows 2025-03-25 2026-12-12 [days] [path]
+
+GDELT throttles far beyond its documented limit (2026-12-15: an address is refused for long stretches after a
+single success). ``fetch-windows`` asks for several days per request (same query, same articles: a window that
+reaches GDELT's 250-article cap is split in half until it does not), waits long after a refusal instead of
+retrying quickly, and stores rows exactly as the per-day fetch does (one row per article, ``day`` = the UTC day
+GDELT saw it, newest first within a day).
 """
 from __future__ import annotations
 
@@ -50,6 +57,80 @@ def fetch_day(day: pd.Timestamp, http: httpx.Client, tries: int = 20) -> list[di
     raise RuntimeError(f"GDELT kept refusing {s}")
 
 
+CAP = 250
+
+
+def _query(a: pd.Timestamp, b: pd.Timestamp, http: httpx.Client) -> list[dict] | None:
+    """Articles seen in the UTC days a..b (inclusive), newest first; None = refused by the rate limiter."""
+    q = urllib.parse.urlencode({"query": QUERY, "mode": "artlist", "maxrecords": CAP, "format": "json", "sort": "datedesc",
+                                "startdatetime": a.strftime("%Y%m%d") + "000000", "enddatetime": b.strftime("%Y%m%d") + "235959"})
+    try:
+        r = http.get(f"{URL}?{q}", timeout=120)
+    except httpx.HTTPError:
+        return None
+    txt = r.text
+    if txt.startswith("Please limit requests") or r.status_code == 429:
+        return None
+    try:
+        arts = json.loads(txt).get("articles", []) if txt.strip() else []
+    except ValueError:
+        return None
+    return [{"day": str(x.get("seendate", ""))[:8], "seendate": x.get("seendate", ""), "domain": x.get("domain", ""),
+             "title": " ".join(str(x.get("title", "")).split()), "url": x.get("url", "")} for x in arts]
+
+
+def fetch_windows(start: str, end: str, days: int = 6, path: Path = PATH, wait_ok: float = 600.0,
+                  wait_refused: float = 1200.0, sleep=time.sleep, http: httpx.Client | None = None) -> pd.DataFrame:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old = pd.read_parquet(path) if path.exists() else pd.DataFrame(columns=["day", "seendate", "domain", "title", "url"])
+    empty_path = path.with_suffix(".empty.json")
+    empty = set(json.loads(empty_path.read_text())) if empty_path.exists() else set()
+    done = set(old["day"]) | empty
+    todo = [d for d in pd.date_range(start, end, freq="D") if d.strftime("%Y%m%d") not in done]
+    rows = [old]
+    queue: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    i = 0
+    while i < len(todo):                                     # windows of consecutive missing days, at most ``days`` long
+        j = i
+        while j + 1 < len(todo) and j + 1 - i < days and todo[j + 1] - todo[j] == pd.Timedelta(days=1):
+            j += 1
+        queue.append((todo[i], todo[j]))
+        i = j + 1
+    own = http is None
+    http = http or httpx.Client(headers={"User-Agent": "research-client/1.0"})
+    try:
+        while queue:
+            a, b = queue.pop(0)
+            got = _query(a, b, http)
+            if got is None:
+                log.info("%s..%s: refused, waiting %.0f s", a.date(), b.date(), wait_refused)
+                queue.insert(0, (a, b))
+                sleep(wait_refused)
+                continue
+            if len(got) >= CAP and a < b:                    # the cap may have cut the window's oldest articles
+                mid = a + pd.Timedelta(days=(b - a).days // 2)
+                queue[:0] = [(a, mid), (mid + pd.Timedelta(days=1), b)]
+                log.info("%s..%s: %d articles (cap), splitting", a.date(), b.date(), len(got))
+                sleep(wait_ok)
+                continue
+            span = {d.strftime("%Y%m%d") for d in pd.date_range(a, b, freq="D")}
+            got = [g for g in got if g["day"] in span]
+            if got:
+                rows.append(pd.DataFrame(got))
+                pd.concat(rows, ignore_index=True).to_parquet(path)
+            have = {g["day"] for g in got}
+            empty |= span - have
+            empty_path.write_text(json.dumps(sorted(empty)))
+            log.info("%s..%s: %d headlines, %d days without any", a.date(), b.date(), len(got), len(span - have))
+            if queue:
+                sleep(wait_ok)
+    finally:
+        if own:
+            http.close()
+    return pd.read_parquet(path) if path.exists() else pd.DataFrame()
+
+
 def fetch(start: str, end: str, wait: float = WAIT) -> pd.DataFrame:
     old = pd.read_parquet(PATH) if PATH.exists() else pd.DataFrame(columns=["day", "seendate", "domain", "title", "url"])
     done = set(old["day"]) | set(old.attrs.get("empty_days", []))
@@ -78,5 +159,9 @@ if __name__ == "__main__":
     if len(sys.argv) >= 4 and sys.argv[1] == "fetch":
         df = fetch(sys.argv[2], sys.argv[3], float(sys.argv[4]) if len(sys.argv) > 4 else WAIT)
         print(len(df), "headlines,", df["day"].nunique(), "days")
+    elif len(sys.argv) >= 4 and sys.argv[1] == "fetch-windows":
+        df = fetch_windows(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 6,
+                           Path(sys.argv[5]) if len(sys.argv) > 5 else PATH)
+        print(len(df), "headlines,", df["day"].nunique() if len(df) else 0, "days")
     else:
         print(__doc__)

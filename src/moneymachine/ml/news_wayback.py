@@ -9,7 +9,8 @@ of items; Decrypt's holds weeks). Days that no saved copy covers simply have no 
 Same row format as ml/news.py: day (UTC, YYYYMMDD, from pubDate), seendate (pubDate, YYYYMMDDTHHMMSSZ),
 domain, title, url; newest first within a day. Resumable: fetched copies are remembered.
 
-    python -m moneymachine.ml.news_wayback fetch 2025-03-24 2026-12-12
+    python -m moneymachine.ml.news_wayback fetch 2025-03-24 2026-12-12 [domain]   # one feed per process, in parallel
+    python -m moneymachine.ml.news_wayback build                                  # union into the parquet
 """
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ CDX = "https://web.archive.org/cdx/search/cdx"
 RAW = "https://web.archive.org/web/{ts}id_/https://{feed}"
 PATH = D.ROOT / "multi" / "news_wayback.parquet"
 SPACING_H = 12
+SPACING = {"decrypt.co": 72}       # one saved Decrypt feed holds weeks of items
 WAIT = 2.5
 
 _ITEM = re.compile(r"<item\b.*?</item>", re.S)
@@ -87,21 +89,34 @@ def _get(http: httpx.Client, url: str, params: dict | None = None, sleep=time.sl
     return None
 
 
-def fetch(start: str, end: str, path: Path = PATH, sleep=time.sleep, http: httpx.Client | None = None) -> pd.DataFrame:
+def _files(path: Path, domain: str) -> tuple[Path, Path]:
+    return path.with_suffix(f".{domain}.items.jsonl"), path.with_suffix(f".{domain}.done.json")
+
+
+def fetch(start: str, end: str, path: Path = PATH, sleep=time.sleep, http: httpx.Client | None = None,
+          feeds: list[str] | None = None) -> pd.DataFrame | None:
+    """Fetch the picked saved copies of each feed (default: all, one after another; ``feeds``: only those, so that
+    several processes can run side by side, each with its own files). Builds the parquet only for a full run."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    items_f, done_f = path.with_suffix(".items.jsonl"), path.with_suffix(".done.json")
-    done = set(json.loads(done_f.read_text())) if done_f.exists() else set()
+    old_done = path.with_suffix(".done.json")                # the first, single-process version kept one list
+    done = set(json.loads(old_done.read_text())) if old_done.exists() else set()
     a, b = pd.Timestamp(start).strftime("%Y%m%d"), pd.Timestamp(end).strftime("%Y%m%d")
     own = http is None
     http = http or httpx.Client(headers={"User-Agent": "research-client/1.0 (academic backtest)"})
     try:
         for domain, feed in FEEDS.items():
+            if feeds and domain not in feeds:
+                continue
+            items_f, done_f = _files(path, domain)
+            if done_f.exists():
+                done |= set(json.loads(done_f.read_text()))
             r = _get(http, CDX, {"url": feed, "from": a, "to": b, "output": "json", "fl": "timestamp",
                                  "filter": "statuscode:200"}, sleep)
             stamps = [x[0] for x in (r.json()[1:] if r is not None and r.text.strip() else [])]
-            todo = [s for s in pick(stamps) if f"{domain}|{s}" not in done]
-            log.info("%s: %d saved copies, %d picked, %d to fetch", domain, len(stamps), len(pick(stamps)), len(todo))
+            picked = pick(stamps, SPACING.get(domain, SPACING_H))
+            todo = [s for s in picked if f"{domain}|{s}" not in done]
+            log.info("%s: %d saved copies, %d picked, %d to fetch", domain, len(stamps), len(picked), len(todo))
             sleep(WAIT)
             for i, s in enumerate(todo):
                 r = _get(http, RAW.format(ts=s, feed=feed), None, sleep)
@@ -111,19 +126,22 @@ def fetch(start: str, end: str, path: Path = PATH, sleep=time.sleep, http: httpx
                         f.write(json.dumps(x, ensure_ascii=False) + "\n")
                 done.add(f"{domain}|{s}")
                 if (i + 1) % 25 == 0 or i + 1 == len(todo):
-                    done_f.write_text(json.dumps(sorted(done)))
+                    done_f.write_text(json.dumps(sorted(x for x in done if x.startswith(domain + "|"))))
                     log.info("%s: %d/%d copies", domain, i + 1, len(todo))
                 sleep(WAIT)
     finally:
         if own:
             http.close()
-    return build(path)
+    return None if feeds else build(path)
 
 
 def build(path: Path = PATH) -> pd.DataFrame:
     """Union of all fetched items, one row per link (or title), newest first within each day."""
-    items_f = Path(path).with_suffix(".items.jsonl")
-    rows = [json.loads(x) for x in items_f.read_text().splitlines() if x.strip()] if items_f.exists() else []
+    path = Path(path)
+    rows = []
+    for f in [path.with_suffix(".items.jsonl"), *sorted(path.parent.glob(path.stem + ".*.items.jsonl"))]:
+        if f.exists():
+            rows += [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
     df = pd.DataFrame(rows, columns=["day", "seendate", "domain", "title", "url"])
     if df.empty:
         return df
@@ -137,8 +155,9 @@ def build(path: Path = PATH) -> pd.DataFrame:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if len(sys.argv) >= 4 and sys.argv[1] == "fetch":
-        df = fetch(sys.argv[2], sys.argv[3])
-        print(len(df), "headlines,", df["day"].nunique() if len(df) else 0, "days")
+        df = fetch(sys.argv[2], sys.argv[3], feeds=sys.argv[4:] or None)
+        if df is not None:
+            print(len(df), "headlines,", df["day"].nunique() if len(df) else 0, "days")
     elif len(sys.argv) >= 2 and sys.argv[1] == "build":
         df = build()
         print(len(df), "headlines,", df["day"].nunique() if len(df) else 0, "days")

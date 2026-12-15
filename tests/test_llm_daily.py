@@ -121,3 +121,17 @@ def test_wayback_rss_parse_pick_and_build(tmp_path):
             f.write(__import__("json").dumps(r) + "\n")
     df = W.build(p)
     assert len(df) == 2 and list(df["title"]) == ["Bitcoin & ETH rally", "Older 'one'"]  # same day, newest first
+
+
+def test_wayback_build_unions_old_and_per_feed_files(tmp_path):
+    import json as _j
+
+    from moneymachine.ml import news_wayback as W
+
+    p = tmp_path / "w.parquet"
+    a = {"day": "20260101", "seendate": "20260101T010000Z", "domain": "a.co", "title": "A", "url": "u1"}
+    b = {"day": "20260101", "seendate": "20260101T050000Z", "domain": "b.co", "title": "B", "url": "u2"}
+    p.with_suffix(".items.jsonl").write_text(_j.dumps(a) + "\n")
+    p.with_suffix(".b.co.items.jsonl").write_text(_j.dumps(b) + "\n" + _j.dumps(a) + "\n")
+    df = W.build(p)
+    assert list(df["title"]) == ["B", "A"]

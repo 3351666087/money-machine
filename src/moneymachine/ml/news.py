@@ -30,7 +30,7 @@ PATH = D.ROOT / "multi" / "news_gdelt.parquet"
 WAIT = 8.0
 
 
-def fetch_day(day: pd.Timestamp, http: httpx.Client, tries: int = 8) -> list[dict]:
+def fetch_day(day: pd.Timestamp, http: httpx.Client, tries: int = 20) -> list[dict]:
     s = day.strftime("%Y%m%d")
     q = urllib.parse.urlencode({"query": QUERY, "mode": "artlist", "maxrecords": 250, "format": "json",
                                 "sort": "datedesc", "startdatetime": f"{s}000000", "enddatetime": f"{s}235959"})
@@ -38,7 +38,7 @@ def fetch_day(day: pd.Timestamp, http: httpx.Client, tries: int = 8) -> list[dic
         r = http.get(f"{URL}?{q}", timeout=60)
         txt = r.text
         if txt.startswith("Please limit requests"):
-            time.sleep(30 * (k + 1))             # GDELT throttles an address for a while after bursts
+            time.sleep(min(60 * (k + 1), 600))   # GDELT throttles well beyond its documented 1 request / 5 s
             continue
         try:
             arts = json.loads(txt).get("articles", []) if txt.strip() else []
@@ -50,7 +50,7 @@ def fetch_day(day: pd.Timestamp, http: httpx.Client, tries: int = 8) -> list[dic
     raise RuntimeError(f"GDELT kept refusing {s}")
 
 
-def fetch(start: str, end: str) -> pd.DataFrame:
+def fetch(start: str, end: str, wait: float = WAIT) -> pd.DataFrame:
     old = pd.read_parquet(PATH) if PATH.exists() else pd.DataFrame(columns=["day", "seendate", "domain", "title", "url"])
     done = set(old["day"]) | set(old.attrs.get("empty_days", []))
     empty_path = PATH.with_suffix(".empty.json")
@@ -69,14 +69,14 @@ def fetch(start: str, end: str) -> pd.DataFrame:
                 empty.add(s)
                 empty_path.write_text(json.dumps(sorted(empty)))
             log.info("%s: %d headlines", s, len(got))
-            time.sleep(WAIT)
+            time.sleep(wait)
     return pd.read_parquet(PATH)
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if len(sys.argv) >= 4 and sys.argv[1] == "fetch":
-        df = fetch(sys.argv[2], sys.argv[3])
+        df = fetch(sys.argv[2], sys.argv[3], float(sys.argv[4]) if len(sys.argv) > 4 else WAIT)
         print(len(df), "headlines,", df["day"].nunique(), "days")
     else:
         print(__doc__)

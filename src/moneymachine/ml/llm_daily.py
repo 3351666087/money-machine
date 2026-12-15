@@ -55,7 +55,8 @@ _lock = threading.Lock()
 
 # ── inputs ───────────────────────────────────────────────────────────────
 def load_news() -> pd.DataFrame:
-    from moneymachine.ml.news import PATH
+    # registration §7 (2026-12-15): headlines from archived RSS feeds; GDELT refused almost every request
+    from moneymachine.ml.news_wayback import PATH
 
     n = pd.read_parquet(PATH)
     n = n[n["title"].str.len() > 0].drop_duplicates(["day", "title"])
@@ -63,7 +64,7 @@ def load_news() -> pd.DataFrame:
 
 
 def headlines(news: pd.DataFrame, t: int) -> list[str]:
-    """Headlines GDELT saw during the UTC day before the decision (all strictly before t)."""
+    """Headlines published during the UTC day before the decision (all strictly before t), newest first."""
     day = pd.Timestamp(t - DAY, unit="ms", tz="UTC").strftime("%Y%m%d")
     x = news[news["day"] == day].head(N_HEAD)
     return [f"[{dom}] {title}" for dom, title in zip(x["domain"], x["title"])]
@@ -255,15 +256,16 @@ def run() -> dict:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    if (sys.argv[1] if len(sys.argv) > 1 else "") == "prefill" and len(sys.argv) > 2 and sys.argv[2] == "L0_numbers":
-        # the numbers-only arm never sees news: its answers go into the cache now and 'run' replays them unchanged
+    if (sys.argv[1] if len(sys.argv) > 1 else "") == "prefill" and len(sys.argv) > 2 and sys.argv[2] in ARMS:
+        # one arm's answers go into the cache (on another machine if need be); 'run' replays them unchanged
         from moneymachine.config import load_env_file
 
         load_env_file()
         if balance_cny() < MIN_BALANCE_CNY:
             raise SystemExit("DeepSeek balance too low")
+        arm = sys.argv[2]
         with httpx.Client(timeout=300) as http:
-            _, logs = run_arm(M.load(), "L0_numbers", None, http, _cache())
+            _, logs = run_arm(M.load(), arm, load_news() if arm == "L1_news" else None, http, _cache())
         print(len(logs), "decisions,", sum(not x["ok"] for x in logs), "failed")
     elif (sys.argv[1] if len(sys.argv) > 1 else "") == "run":
         out = run()

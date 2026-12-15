@@ -249,7 +249,8 @@ def run() -> dict:
     reg = Registry()
     for arm in ARMS:
         m = res["arms"][arm]
-        reg.record(FAMILY, arm, {"model": MODEL, "start": START, "end": END, "max_tokens": MAX_TOKENS},
+        # the arm is part of the config: the registry keys trials by config hash, and without it L0 replaced L1
+        reg.record(FAMILY, arm, {"arm": arm, "model": MODEL, "start": START, "end": END, "max_tokens": MAX_TOKENS},
                    {k: v for k, v in m.items() if not isinstance(v, dict)} | {"by_year": m["by_year"]}, series[arm])
     return res
 

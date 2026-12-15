@@ -53,3 +53,20 @@ def test_execute_constant_weights_matches_hand_calculation():
     assert first_cost > 0 and ex["cost"].iloc[1:].max() < first_cost      # only drift trades after day 1
     expect = 0.5 * r.loc[t0, "BTC"] - 0.5 * r.loc[t0, "ETH"] - 0.5 * 0.0001 + 0.5 * 0.0001 - first_cost
     assert abs(ex.loc[t0, "net"] - expect) < 1e-12
+
+
+def test_optcond_never_sells_when_conditions_fail(monkeypatch):
+    from moneymachine.ml import multi as M
+    from moneymachine.ml import optcond as O
+
+    d = fake(days=400)
+    d["spot"] = d["px"]
+    t0 = int(d["days"][0])
+    d["lend"] = {"USDT": pd.DataFrame({"lendingRate": 0.02, "rate": 0.03}, index=d["days"])}
+    d["px"].loc[:] = np.linspace(200, 100, len(d["px"]))[:, None]       # steady fall: trend never long
+    monkeypatch.setattr(M, "START", int(d["days"][150]))
+    monkeypatch.setattr(M, "END", int(d["days"][-2]))
+    r = O.cond_short_put(d)
+    assert (r["idle"] == 1.0).all() and r["net"].abs().max() == 0.0
+    r2 = O.cond_short_put(d, use_trend=False, use_iv=False)
+    assert (r2["idle"] < 1.0).any()

@@ -141,6 +141,7 @@ def main(argv: list[str] | None = None) -> int:
             "last_equity": ({"age_min": round((time.time() - eq["ts"]) / 60, 1), "equity": eq["equity"], "nav": eq["nav"],
                              "peak": tr.L.get("peak"), "detail": json.loads(eq["detail"])} if eq else None),
             "carry": tr.L.get("carry"),
+            "resting": tr.L.get("resting", {}),
             "shadow": ({"days": int(sh["gap"].notna().sum()), "cum_gap": float(sh["gap"].fillna(0).sum()),
                         "lending_usdt": float(sh["lending_usdt"].fillna(0).sum())} if len(sh) else None),
             "problems": [dict(e) for e in tr.L.events("crit")][-5:]}, indent=1, default=str, ensure_ascii=False))

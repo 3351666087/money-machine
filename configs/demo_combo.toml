@@ -9,6 +9,8 @@ name = "CMB"            # client order id prefix (T1c uses "T1c": the two progra
 root = "runs/real/combo"
 
 maker_wait_s = 240      # per leg: quote post-only at the touch for up to 4 minutes (split between a leg's pieces)
+maker_hold_h = 4        # from 2026-12-16 (registration amendment): every leg rests post-only at the touch up to 4 h, not repriced,
+                        # then what is left goes out as capped IOC; maker_wait_s only applies when a decision starts after 05:20
 reprice_s = 60
 taker_cap_bp = 20       # then IOC limit orders at most 20 bp through the quote
 taker_tries = 3

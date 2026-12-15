@@ -632,6 +632,144 @@ def test_manual_flatten_closes_borrowed_coin_and_perps(tmp_path):
     assert tr.L.get("halted") is True and "manual_flatten" in crit(tr) and "flatten_incomplete" not in crit(tr)
 
 
+# ── resting orders (maker_hold_h, amendment of 2026-12-15) ───────────────
+HOLD = {"maker_hold_h": 4.0}
+
+
+def trade_through(ex: FakeCombo, frac: float = 1.0) -> int:
+    """The market trades through our resting post-only orders: ``frac`` of what each still needs fills at its price."""
+    n = 0
+    for o in ex.orders.values():
+        if o["kind"] == "post_only" and o["state"] in ("live", "partially_filled"):
+            q = floor_to((o["sz"] - o["fill"]) * D(str(frac)), parse_spec(o["inst"], OKX_SPECS[o["inst"]])["lot"])
+            if q > 0:
+                ex._fill(o, q, o["px"])
+                n += 1
+            o["state"] = "filled" if o["fill"] >= o["sz"] else "partially_filled"
+    return n
+
+
+def ours_open(ex: FakeCombo) -> list:
+    return [c for i, c in ex.pending() if c.startswith("CMB")]
+
+
+def test_resting_orders_wait_on_the_book_then_what_is_left_goes_out_as_ioc(tmp_path):
+    tr, ex, clock, _ = make(tmp_path, closes(+1), **HOLD)
+    ex.maker = "rest"
+    assert tr.run_once() == "working"
+    p, n = plan_of(tr), len(ex.log)
+    assert tr.L.decision(T0)["status"] == "executing" and n == len(ours_open(ex)) >= 6       # 4 legs, spot in pieces
+    assert {x[2] for x in ex.log} == {"post_only"} and set(tr.L.get("resting")) == set(ours_open(ex))
+    assert all(r["until"] == T0 + 60_000 + 4 * 3_600_000 for r in tr.L.get("resting").values())
+    assert all(notional(ex, i, sz) <= 0.25 * E0 for i, _, _, sz, _ in ex.log)
+    for k in range(3):                                     # the market comes to us in steps; the price runs away
+        assert trade_through(ex, 0.5) == n
+        ex.set_px(50_000 * (1.05 + 0.02 * k), 2_500 * (1.05 + 0.02 * k))
+        clock.sleep(300)
+        assert tr.run_once() == "working" and len(ex.log) == n                         # nothing new is sent
+    warns = [e["kind"] for e in tr.L.events("warn")]
+    assert "external_flow" not in warns and "order_recovered" not in warns and "order_cancelled" not in warns
+    assert all(D(o["fill_sz"]) == ex.orders[o["cl_id"]]["fill"] for o in tr.L.orders())    # fills on record as they come
+    clock.t = T0 + 60_000 + 4 * 3_600_000                  # the hold is over: cancel, the rest goes out as IOC
+    assert tr.run_once() == "done" and tr.L.decision(T0)["status"] == "done"
+    assert ours_open(ex) == [] and tr.L.get("resting") == {}
+    ioc = [x for x in ex.log[n:]]
+    assert ioc and {x[2] for x in ioc} == {"ioc"}
+    assert len([e for e in tr.L.events() if e["kind"] == "rest_ended"]) == n
+    assert_on_target(tr, ex, p) and crit(tr) == []
+    assert "external_flow" not in [e["kind"] for e in tr.L.events("warn")]
+    assert tr.run_once() == "idle"
+
+
+def test_resting_orders_all_filled_finish_the_day_without_ioc(tmp_path):
+    tr, ex, clock, _ = make(tmp_path, closes(-1), **HOLD)
+    ex.maker = "rest"
+    assert tr.run_once() == "working"
+    n = len(ex.log)
+    trade_through(ex, 1.0)
+    clock.sleep(300)
+    assert tr.run_once() == "done" and len(ex.log) == n and crit(tr) == []
+    assert_on_target(tr, ex, plan_of(tr))
+
+
+def test_a_restart_never_quotes_twice(tmp_path):
+    tr, ex, clock, mk = make(tmp_path, closes(+1), **HOLD)
+    ex.maker = "rest"
+    assert tr.run_once() == "working"
+    n = len(ex.log)
+    clock.sleep(300)
+    again = ComboTrader(tr.cfg, ex, mk, now=clock.now, sleep=clock.sleep)
+    assert again.run_once() == "working" and len(ex.log) == n and len(ours_open(ex)) == n
+    assert "order_recovered" not in [e["kind"] for e in again.L.events("warn")]
+
+
+def test_a_crash_while_quoting_leaves_the_missing_legs_to_the_ioc_step(tmp_path):
+    tr, ex, clock, mk = make(tmp_path, closes(+1), **HOLD)
+    ex.maker = "rest"
+
+    def killed(k):
+        if k == 3:
+            raise RuntimeError("process killed")
+    ex.after_accept = killed                                # dies right after the third quote was accepted
+    with pytest.raises(RuntimeError):
+        tr.run_once()
+    ex.after_accept = None
+    clock.sleep(300)
+    again = ComboTrader(tr.cfg, ex, mk, now=clock.now, sleep=clock.sleep)
+    assert again.run_once() == "working" and len(ex.log) == 3                          # no second round of quotes
+    assert len(again.L.get("resting")) == 2                                            # the third was never recorded…
+    assert "order_recovered" in [e["kind"] for e in again.L.events("warn")]            # …so it was cancelled as such
+    trade_through(ex, 1.0)
+    clock.sleep(300)
+    assert again.run_once() == "done" and {x[2] for x in ex.log[3:]} == {"ioc"}
+    assert_on_target(again, ex, plan_of(again))
+
+
+def test_stop_cancels_resting_orders_and_resume_finishes_the_day(tmp_path):
+    tr, ex, clock, _ = make(tmp_path, closes(+1), **HOLD)
+    ex.maker = "rest"
+    assert tr.run_once() == "working"
+    n = len(ex.log)
+    tr.stop_file.write_text("x")
+    clock.sleep(300)
+    assert tr.run_once() == "stopped" and ours_open(ex) == [] and len(ex.log) == n and tr.L.get("resting") == {}
+    tr.stop_file.unlink()
+    tr.resume()
+    clock.sleep(300)
+    assert tr.run_once() == "done" and {x[2] for x in ex.log[n:]} == {"ioc"}
+    assert_on_target(tr, ex, plan_of(tr))
+
+
+def test_margin_stop_while_orders_rest_cancels_them_and_closes_everything(tmp_path):
+    tr, ex, clock, _ = make(tmp_path, closes(-1), **HOLD)
+    ex.maker = "rest"
+    assert tr.run_once() == "working"
+    trade_through(ex, 0.5)
+    ex.mgn_ratio = 1.8
+    clock.sleep(300)
+    assert tr.run_once() == "halted" and ours_open(ex) == []
+    assert all(ex.pos[i] == 0 for i in PERPS) and all(ex.cash[c] >= 0 for c in COINS)
+    assert all(ex.cash[c] * ex.px[SPOT[c]] < tr.cfg.dust_usdt for c in COINS)
+    clock.sleep(300)
+    assert tr.run_once() == "stopped" and tr.L.get("resting") == {}
+
+
+def test_a_late_start_uses_the_short_maker_path_and_hold_is_bounded(tmp_path):
+    px = closes(+1)
+    tr, ex, clock, mk = make(tmp_path, px, at=T0 + int(5.4 * 3_600_000), **HOLD)
+    assert tr.run_once() == "done" and tr.L.get("resting", {}) == {}                    # 6 min of hold left: not worth it
+    tr2, ex2, _, _ = make(tmp_path / "b", px, at=T0 + 3 * 3_600_000, **HOLD)
+    ex2.maker = "rest"
+    assert tr2.run_once() == "working"
+    assert all(r["until"] == T0 + int(5.5 * 3_600_000) for r in tr2.L.get("resting").values())   # not past 05:30
+    p = tmp_path / "c.toml"
+    p.write_text('maker_hold_h = 5.5\n')
+    with pytest.raises(ValueError):
+        ComboConfig.load(p)
+    p.write_text('maker_hold_h = 4\n')
+    assert ComboConfig.load(p).maker_hold_h == 4.0
+
+
 def test_late_data_waits_then_the_day_is_missed(tmp_path):
     px = closes(+1)
     tr, ex, clock, mk = make(tmp_path, px)

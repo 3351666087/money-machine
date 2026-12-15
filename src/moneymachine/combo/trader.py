@@ -19,6 +19,11 @@ trend account's (realtrade/trader.py), imported. What is new here:
 - Shadow backtest (§4): for every executed day, a row with the backtest's return for that decision and the day's
   closes (S1, S7, S2 formulas and cost assumptions) next to the account's return over the same closes; the
   difference is the execution error. Idle-USDT lending is accrued in the same row, bookkeeping only.
+- Resting orders (``maker_hold_h`` > 0; registration amendment of 2026-12-15, the v4 E1e / E2 rule): the first run
+  of a decision quotes every leg post-only at the touch and leaves the orders on the book, not repriced; later runs
+  only record their fills. When the hold ends (at most ``max_delay_h`` − 0.5 h after 00:00), or a STOP / halt
+  comes, what is still open is cancelled, and the run sends whatever the positions still miss as capped IOC orders.
+  With 0 the order path is the trend account's (post-only for ``maker_wait_s``, repriced, then IOC) as before.
 """
 from __future__ import annotations
 
@@ -60,6 +65,7 @@ class ComboConfig:
     fee_buffer: float = 0.002              # used by the shared order code when a buy is refused for balance
     flow_usdt: float = 50.0                # unexplained equity change above max(this, 0.5% of E) = a transfer
     shadow_wait_h: float = 30.0            # wait this long after a day ends for its funding / lending data
+    maker_hold_h: float = 0.0              # > 0: post-only orders rest at the touch this long, then capped IOC
 
     @property
     def insts(self) -> tuple[str, ...]:
@@ -78,6 +84,8 @@ class ComboConfig:
             raise ValueError("name must be alphanumeric, at most 8 characters")
         if cfg.dust_usdt <= 0 or cfg.max_day_frac <= 0 or cfg.maker_wait_s < 0:
             raise ValueError("dust_usdt and max_day_frac must be positive, maker_wait_s not negative")
+        if not 0 <= cfg.maker_hold_h <= cfg.max_delay_h - 1:
+            raise ValueError("maker_hold_h must be between 0 and max_delay_h - 1 (the IOC remainder needs time)")
         return cfg
 
 
@@ -191,13 +199,73 @@ class ComboTrader(Trader):
         self._remember(snap)
         return out
 
+    # ── orders left on the book ──────────────────────────────────────────
+    def _settle_resting(self) -> set[str]:
+        """Resting orders: record their fills; cancel the ones whose hold is over or that a STOP / halt ends.
+        Returns the client ids still resting."""
+        resting, keep, now = self.L.get("resting", {}) or {}, {}, self.now()
+        for cid, r in resting.items():
+            row = self.L.orders("cl_id=?", (cid,))
+            if not row or row[0]["state"] in ("filled", "canceled", "mmp_canceled", "void"):
+                continue
+            st = self.x.order(r["inst"], cid)
+            if st is None:
+                self.L.order_update(None, cid)
+                continue
+            if not st.final and now < r["until"] and not self.stopped:
+                self.L.order_update(st)                          # partial fills so far
+                keep[cid] = r
+                continue
+            if not st.final:
+                self.x.cancel(r["inst"], cid)
+                st = self._final_state(r["inst"], cid)
+                why = "STOP / halt" if self.stopped else "hold over"
+                self.L.event("info", "rest_ended", f"{cid} {r['inst']}: {why}, filled {st.fill_sz} of {row[0]['sz']}")
+            self.L.order_update(st)
+        self.L.set("resting", keep)
+        return set(keep)
+
+    def _settle_open_orders(self) -> None:
+        """The trend account's recovery (cancel what an interrupted run left open, record what filled), except for
+        orders that are resting on purpose."""
+        keep = self._settle_resting()
+        for o in self.L.orders("state NOT IN ('filled','canceled','mmp_canceled','void')"):
+            if o["cl_id"] in keep:
+                continue
+            st = self.x.order(o["inst"], o["cl_id"])
+            if st is None:
+                self.L.order_update(None, o["cl_id"])           # never reached the exchange
+                continue
+            if not st.final:
+                self.x.cancel(o["inst"], o["cl_id"])
+                st = self._final_state(o["inst"], o["cl_id"])
+            self.L.order_update(st)
+            self.L.event("warn", "order_recovered", f"{o['cl_id']} from an interrupted run: {st.state}, "
+                         f"filled {st.fill_sz}")
+        seen = set(self.L.get("foreign_orders", []))
+        for inst, cid in self.x.pending():
+            if cid in keep:
+                continue
+            if cid.startswith(self.cfg.name) and inst in self.cfg.insts:
+                self.x.cancel(inst, cid)
+                self.L.event("warn", "order_cancelled", f"open order {cid} on {inst} was not in the ledger's open set")
+            elif f"{inst}:{cid}" not in seen:
+                seen.add(f"{inst}:{cid}")
+                self.L.event("warn", "foreign_order", f"an open order on {inst} was not placed by this program")
+        self.L.set("foreign_orders", sorted(seen))
+
     def _halt_and_flatten(self) -> tuple[str, CSnap]:
         self.L.set("halted", True)
         self._flatten()
         return "halted", self.snapshot()
 
     def _remember(self, snap: CSnap) -> None:
-        self.L.set("last", {"ts": time.time(), **snap.state()})
+        # resting orders' fills so far: a later fill of an order created before this snapshot is counted from here
+        open_fills = {}
+        for cid in self.L.get("resting", {}) or {}:
+            for o in self.L.orders("cl_id=?", (cid,)):
+                open_fills[cid] = [o["fill_sz"], o["avg_px"], o["fee"]]
+        self.L.set("last", {"ts": time.time(), **snap.state(), "open_fills": open_fills})
 
     def _look_around(self, snap: CSnap) -> None:
         """Positions this program does not trade, and assets outside USDT / BTC / ETH: reported, never touched."""
@@ -214,12 +282,21 @@ class ComboTrader(Trader):
                             "account are not part of E")
 
     # ── NAV, transfers, daily marks ──────────────────────────────────────
-    def _fill_value(self, since: float, snap: CSnap) -> float:
-        """Equity change our own fills (and their fees) explain, for orders created after ``since``: each fill is
-        worth its quantity times (price now − fill price)."""
-        out = Decimal(0)
-        for o in self.L.orders("created > ?", (since,)):
-            fill, px = Decimal(o["fill_sz"]), Decimal(o["avg_px"])
+    def _fill_value(self, since: float, snap: CSnap, open_fills: dict | None = None) -> float:
+        """Equity change our own fills (and their fees) explain since the last snapshot: each fill is worth its
+        quantity times (price now − fill price). Orders created after ``since`` count in full; resting orders that
+        were already open then (``open_fills``: their fill, average price and fee at that snapshot) count only
+        what they filled since."""
+        out, open_fills = Decimal(0), open_fills or {}
+        for o in self.L.orders("created > ? OR updated > ?", (since, since)):
+            fill, px, fee = Decimal(o["fill_sz"]), Decimal(o["avg_px"]), Decimal(o["fee"])
+            if o["created"] <= since:
+                if o["cl_id"] not in open_fills:
+                    continue                               # final before the last snapshot: already in its equity
+                f0, p0, fee0 = (Decimal(v) for v in open_fills[o["cl_id"]])
+                if fill == f0:
+                    continue
+                px, fee, fill = (fill * px - f0 * p0) / (fill - f0), fee - fee0, fill - f0
             if fill == 0:
                 continue
             inst, sign = o["inst"], (1 if o["side"] == "buy" else -1)
@@ -230,16 +307,16 @@ class ComboTrader(Trader):
                 price, coins = snap.mid[inst], fill
             out += sign * coins * (price - px)
             if o["fee_ccy"] == coin:
-                out += Decimal(o["fee"]) * snap.mid[SPOT[coin]]
+                out += fee * snap.mid[SPOT[coin]]
             elif o["fee_ccy"]:
-                out += Decimal(o["fee"])
+                out += fee
         return float(out)
 
     def _account(self, snap: CSnap) -> None:
         last, units = self.L.get("last"), self.L.get("units")
         ext = 0.0
         if last is not None:
-            expected = float(last["equity"]) + self._fill_value(last["ts"], snap)
+            expected = float(last["equity"]) + self._fill_value(last["ts"], snap, last.get("open_fills"))
             for c in COINS:
                 expected += float(Decimal(last["qty"][c]) * (snap.mid[SPOT[c]] - Decimal(last["mid"][c])))
                 expected += float(Decimal(last["perp"][c]) * (snap.mark[PERP[c]] - Decimal(last["mark"][c])))
@@ -345,6 +422,8 @@ class ComboTrader(Trader):
         if p["carry_reset"]:
             self.L.set("carry", p["carry"])                      # the carry leg's quantities from now on
         status, snap = self._execute(t, p, snap)
+        if status == "working":                                  # orders resting on the book: not finished yet
+            return status, snap
         self.L.decision_status(t, status)
         self.L.event("info" if status == "done" else "crit", f"decision_{status}", "after trading: " + "; ".join(
             f"{c} spot {snap.qty[c]:.6f} (rule {p['spot_qty'][SPOT[c]]:.6f}), perp {snap.perp[PERP[c]]['pos']} "
@@ -388,6 +467,56 @@ class ComboTrader(Trader):
                    for o in self.L.orders("t=?", (t,)))
 
     def _execute(self, t: int, p: dict, snap: CSnap) -> tuple[str, CSnap]:
+        if self.cfg.maker_hold_h <= 0:
+            return self._execute_now(t, p, snap)
+        if any(r["t"] == t for r in (self.L.get("resting", {}) or {}).values()):
+            return "working", snap                               # fills are recorded by _settle_resting
+        if self.L.get("rest_started") != t:
+            now = self.now()
+            until = min(now + self.cfg.maker_hold_h * HOUR, t + int((self.cfg.max_delay_h - 0.5) * HOUR))
+            if until - now < 10 * 60_000:                        # started too late to rest: the short maker path
+                self.L.set("rest_started", t)
+                return self._execute_now(t, p, snap)
+            self.L.set("rest_started", t)                        # before the first order: a crash never quotes twice
+            self._rest_all(t, p, snap, until)
+            if self.L.get("resting", {}):
+                return "working", self.snapshot()
+        # every resting order has ended (filled, or cancelled when its hold ran out): the rest as capped IOC
+        return self._execute_now(t, p, self.snapshot(), maker=False)
+
+    def _rest_all(self, t: int, p: dict, snap: CSnap, until: int) -> None:
+        """Quote every leg post-only at the touch, in pieces of at most 25% of E, and leave the orders resting.
+        Legs the caps refuse or below the exchange minimum are left to the IOC step, which reports them."""
+        day = self._day_notional(t)
+        for leg in self.legs(p, snap):
+            if leg["qty"] < leg["min"] or day + leg["value"] > self.cfg.max_day_frac * snap.equity:
+                continue
+            day += leg["value"]
+            mid = Decimal(p["mid"][leg["inst"]])
+            for piece in leg["pieces"]:
+                if piece >= leg["min"]:
+                    self._rest(leg["inst"], leg["side"], piece, t, mid, until)
+
+    def _rest(self, inst: str, side: str, qty: Decimal, t: int, mid: Decimal, until: int) -> None:
+        """One post-only order at the touch, left on the book until ``until``. A quote that would cross is refused
+        by OKX: re-read the touch and try again, at most three times."""
+        sp = self.spec(inst)
+        for _ in range(3):
+            q = self.x.ticker(inst)
+            px = floor_to(q["bid"], sp["tick"]) if side == "buy" else ceil_to(q["ask"], sp["tick"])
+            st = self._send(inst, side, qty, px, "post_only", t, mid)
+            if not st.final:
+                resting = self.L.get("resting", {}) or {}
+                resting[st.cl_id] = {"t": t, "inst": inst, "until": until}
+                self.L.set("resting", resting)
+                return
+            if st.fill_sz > 0:
+                qty -= st.fill_sz                                # filled at once (in full, or partly and closed)
+                if qty < sp["min"]:
+                    return
+            self.sleep(self.cfg.poll_s)
+
+    def _execute_now(self, t: int, p: dict, snap: CSnap, maker: bool = True) -> tuple[str, CSnap]:
         clean = True
         for leg in self.legs(p, snap):
             inst, side = leg["inst"], leg["side"]
@@ -404,7 +533,7 @@ class ComboTrader(Trader):
             for piece in leg["pieces"]:
                 if piece < leg["min"]:
                     continue
-                if self._work(inst, side, piece, t, mid, wait_s=wait) >= leg["min"]:
+                if self._work(inst, side, piece, t, mid, maker=maker, wait_s=wait) >= leg["min"]:
                     clean = False
                     break
             snap = self.snapshot()                                # positions after this leg

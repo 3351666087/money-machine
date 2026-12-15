@@ -102,3 +102,22 @@ def test_news_windows_split_at_cap_and_keep_day_order(tmp_path):
     assert list(df[df["day"] == "20250102"]["title"]) == ["20250102-20", "20250102-10"]   # newest first
     import json as _j
     assert "20250103" in _j.loads((tmp_path / "n.empty.json").read_text())
+
+
+def test_wayback_rss_parse_pick_and_build(tmp_path):
+    from moneymachine.ml import news_wayback as W
+
+    raw = """<rss><channel><title>Feed</title>
+    <item><title><![CDATA[Bitcoin &amp; ETH rally]]></title><link>https://x.co/a</link><pubDate>Thu, 05 Feb 2026 02:05:17 +0000</pubDate></item>
+    <item><title>Older &#39;one&#39;</title><link>https://x.co/b</link><pubDate>Wed, 04 Feb 2026 23:30:00 -0200</pubDate></item>
+    <item><title>No date</title><link>https://x.co/c</link></item></channel></rss>"""
+    rows = W.parse_rss(raw, "x.co")
+    assert [r["title"] for r in rows] == ["Bitcoin & ETH rally", "Older 'one'"]
+    assert rows[1]["day"] == "20260205" and rows[1]["seendate"] == "20260205T013000Z"     # -0200 → next UTC day
+    assert W.pick(["20260101000000", "20260101060000", "20260101130000", "20260102000000"], 12) == ["20260101000000", "20260101130000"]
+    p = tmp_path / "w.parquet"
+    with p.with_suffix(".items.jsonl").open("w") as f:
+        for r in rows + rows[:1]:                                                       # the same link twice
+            f.write(__import__("json").dumps(r) + "\n")
+    df = W.build(p)
+    assert len(df) == 2 and list(df["title"]) == ["Bitcoin & ETH rally", "Older 'one'"]  # same day, newest first

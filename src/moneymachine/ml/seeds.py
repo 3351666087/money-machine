@@ -384,7 +384,11 @@ def run_pool(units, coin, lot, closes, r, harvest, w0, s_i, e_i, record_every):
     onot = np.zeros(nu)
     oid = np.zeros(nu, dtype=np.int64)
     n_open = 0
-    skipped = np.full(nu, False)
+    maxpos = 1
+    for q in range(nu):
+        if units[q, POS] + 1 > maxpos:
+            maxpos = int(units[q, POS]) + 1
+    skipped = np.full(maxpos, False)
     taken = 0
     death = -1
     peak = w0

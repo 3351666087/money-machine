@@ -10,10 +10,16 @@ Funding and OKX's snapshot instant (see core.Lab):
     T       as simulated: receivers (fr_*) collect |rate|, payers (fp_*) entering after T pay nothing
     onset   charged when the contract was evidently processed (first 50 ms of receivers' exit flow, exchange time,
             from the recording): a payer entering before it pays |rate|, a receiver leaving before it gets nothing
+    break   charged at the break: the start of the 50 ms bin in T..T+3 s with the largest payer-favorable move of
+            the last OKX trade price (amendment of 2026-12-18 ~20:40 UTC: the onset fires on two-sided trading at T
+            before the break in about half of the historical events)
     worst   the same with processing assumed at T + 2 s
-  batch 3 runs in a lab that already charges at the flow onset: its simulated funding is the only reading.
+  batch 3 runs in a lab that charges at its own flow trigger (~ the onset reading); all four readings are computed
+  from its episodes the same way.
 Pass rule (registration): >= 30 entries (>= 20 for the 0.3% variants), mean > 0 and t > 2; fail: 30 entries, mean <= 0.
-The onsets are cached in OUT/sim/onsets.json (recordings are kept 48 h).
+Which reading counts follows the demo test of the snapshot rule (probe_snapshot_steps.py): T if OKX charges at T,
+break if it charges at processing; until then every reading is shown.
+Onsets and breaks are cached in OUT/sim/onsets.json and breaks.json (recordings are kept 48 h).
 """
 from __future__ import annotations
 
@@ -93,6 +99,51 @@ def onsets_for(out: str, insts_T: set[tuple[str, int]], rates: dict[str, float],
     return cache
 
 
+def breaks_for(out: str, insts_T: set[tuple[str, int]], rates: dict[str, float], cache_path: str) -> dict[str, int]:
+    """Start (ms after T, exchange time) of the 50 ms bin in T..T+3 s with the largest payer-favorable move of the
+    last OKX trade price. None: no trade."""
+    cache = json.load(open(cache_path)) if os.path.exists(cache_path) else {}
+    todo = {(i, T) for i, T in insts_T if f"{i}|{T}" not in cache and f"{i}|{T}" in rates}
+    if not todo:
+        return cache
+    by_hour = defaultdict(set)
+    for i, T in todo:
+        by_hour[time.strftime("%Y%m%d_%H", time.gmtime(T / 1e9 - 1))].add((i, T))
+        by_hour[time.strftime("%Y%m%d_%H", time.gmtime(T / 1e9))].add((i, T))
+    trades = defaultdict(list)
+    want = {i for i, _ in todo}
+    for h, items in by_hour.items():
+        p = os.path.join(out, "ev", f"ev_{h}.tsv.gz")
+        if not os.path.exists(p):
+            continue
+        Ts = {T for _, T in items}
+        for line in lines(p):
+            x = line.split("\t")
+            if len(x) < 8 or x[1] != "T" or x[2] not in want:
+                continue
+            ems = int(x[7])
+            for T in Ts:
+                if -5000 <= ems - T // 1_000_000 < 3_000:
+                    trades[(x[2], T)].append((ems - T // 1_000_000, float(x[3])))
+    for i, T in todo:
+        z = sorted(trades.get((i, T)) or [])
+        pre = [p for r, p in z if r < 0]
+        if not pre:
+            continue
+        payer = 1 if rates[f"{i}|{T}"] > 0 else -1
+        rel, px = np.array([r for r, _ in z]), np.array([p for _, p in z])
+
+        def lv(ms):
+            j = np.searchsorted(rel, ms, side="right") - 1
+            return payer * (px[j] / pre[-1] - 1) * 1e4 if j >= 0 else 0.0
+        edges = list(range(0, 3001, 50))
+        v = [lv(e) for e in edges]
+        d = np.diff(v)
+        cache[f"{i}|{T}"] = int(edges[int(np.argmax(d))])
+    json.dump(cache, open(cache_path, "w"))
+    return cache
+
+
 def episodes(f: pd.DataFrame) -> list[dict]:
     out = []
     for (run, st, inst), g in f.sort_values("t_ns").groupby(["run_id", "strategy", "inst"]):
@@ -134,6 +185,7 @@ def main() -> None:
     keys = {(r.inst, int(r.T)) for r in E.itertuples()}
     rates = rates_for(keys, os.path.join(a.out, "sim", "rates.json"))
     ons = onsets_for(a.out, keys, rates, os.path.join(a.out, "sim", "onsets.json"))
+    brk = breaks_for(a.out, keys, rates, os.path.join(a.out, "sim", "breaks.json"))
     rows = []
     for e in E.itertuples():
         k = f"{e.inst}|{int(e.T)}"
@@ -146,22 +198,20 @@ def main() -> None:
         receives = (e.side == (1 if rate < 0 else -1))           # long receives when the rate is negative
         held_at_T = e.t_in < e.T <= (e.t_out or 0)
         fund_T = abs(rate) * 1e4 * (1 if receives else -1) if held_at_T else 0.0
-        o = ons.get(k)
+        o, b = ons.get(k), brk.get(k)
         rec = {"strategy": e.strategy, "inst": e.inst.split("-")[0], "T": pd.Timestamp(int(e.T), tz="UTC").strftime("%m-%d %H:%M"),
-               "rate_%": round(rate * 100, 3), "gross": gross, "fees": fees, "onset_ms": o}
-        if e.strategy.startswith(("fw_", "fs_", "fs2_", "frs_")):       # batch 3: flow-mode lab
-            # by design only frs_ holds through the processing (it leaves on the burst); fw_ is flat before T,
-            # fs_/fs2_ enter on or after the burst. Cross-check: the funding column of summary.jsonl.
-            fund = abs(rate) * 1e4 if (e.strategy.startswith("frs_") and e.t_in < e.T <= (e.t_out or 0)) else 0.0
-            rec.update(net_T=gross - fees + fund, net_onset=gross - fees + fund, net_worst=gross - fees + fund)
-        else:
-            def held_at(snap_ns):
-                return e.t_in < snap_ns <= (e.t_out or 0)
-            snap_o = e.T + ((o if o is not None else 2000) + 22) * 1_000_000
-            snap_w = e.T + 2_000_000_000
-            f_o = abs(rate) * 1e4 * (1 if receives else -1) if held_at(snap_o) else 0.0
-            f_w = abs(rate) * 1e4 * (1 if receives else -1) if held_at(snap_w) else 0.0
-            rec.update(net_T=gross - fees + fund_T, net_onset=gross - fees + f_o, net_worst=gross - fees + f_w)
+               "rate_%": round(rate * 100, 3), "gross": gross, "fees": fees, "onset_ms": o, "break_ms": b}
+
+        def held_at(snap_ns):
+            return e.t_in < snap_ns <= (e.t_out or 0)
+
+        def fund_at(snap_ns):                                     # exchange-time instants -> local time: +22 ms
+            return abs(rate) * 1e4 * (1 if receives else -1) if held_at(snap_ns) else 0.0
+        f_o = fund_at(e.T + ((o if o is not None else 2000) + 22) * 1_000_000)
+        f_b = fund_at(e.T + ((b if b is not None else 2000) + 22) * 1_000_000)
+        f_w = fund_at(e.T + 2_000_000_000)
+        rec.update(net_T=gross - fees + fund_T, net_onset=gross - fees + f_o, net_break=gross - fees + f_b,
+                   net_worst=gross - fees + f_w)
         rows.append(rec)
     R = pd.DataFrame(rows)
     pd.set_option("display.width", 200)
@@ -172,17 +222,14 @@ def main() -> None:
     for st, g in R.groupby("strategy"):
         need = 20 if "_030" in st else 30
         row = {"strategy": st, "n": len(g), "need": need}
-        for col in ("net_T", "net_onset", "net_worst"):
+        for col in ("net_T", "net_onset", "net_break", "net_worst"):
             m, sd = g[col].mean(), g[col].std(ddof=1) if len(g) > 1 else float("nan")
             row[col] = round(m, 1)
             row[f"t_{col[4:]}"] = round(m / (sd / np.sqrt(len(g))), 2) if len(g) > 1 and sd > 0 else None
-        verdict = "running"
-        tt = row["t_onset"]
-        if len(g) >= need and row["net_onset"] > 0 and tt is not None and tt > 2:
-            verdict = "PASS (onset reading)"
-        elif len(g) >= 30 and row["net_onset"] <= 0:
-            verdict = "FAIL"
-        row["verdict"] = verdict
+        for rd in ("T", "break"):                               # the reading that counts follows the demo test
+            m, tt = row[f"net_{rd}"], row[f"t_{rd}"]
+            row[f"verdict_{rd}"] = ("PASS" if len(g) >= need and m > 0 and tt is not None and tt > 2
+                                    else "FAIL" if len(g) >= 30 and m <= 0 else "running")
         out.append(row)
     print(pd.DataFrame(out).to_string(index=False))
 

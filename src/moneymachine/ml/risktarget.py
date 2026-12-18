@@ -133,7 +133,7 @@ def show(out: dict) -> None:
         if "gross_by_year" in m:
             print(f"{'':9s} avg gross by year { {y: round(v, 2) for y, v in m['gross_by_year'].items()} }")
         if "verdict" in m:
-            print(f"{'':9s} verdict {m['verdict']}  absolute {m['absolute']}")
+            print(f"{'':9s} verdict {m['verdict']}  absolute {m.get('absolute')}")
 
 
 if __name__ == "__main__":

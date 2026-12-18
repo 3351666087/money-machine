@@ -172,3 +172,34 @@ def test_wicknet_buys_the_wick_and_takes_profit_on_the_rebound():
     assert wn.sx.p("X").qty == pytest.approx(0.0)
     pnl = wn.sx.equity(lab.books)["X"]
     assert pnl == pytest.approx(98.51 - 97.0 - (97.0 + 98.51) * MAKER)     # TP = 97 + 0.5 x (100.01 - 97), rounded up
+
+
+def test_deepquote_buys_an_okx_only_dip_and_exits_at_fair():
+    from moneymachine.mslab import strategies as S
+    ct, tick = {"X": 1.0}, {"X": 0.01}
+    meta = S.Meta(ct, tick, {"X": 1.0}, {"X": 1.0})
+    dq = S.DeepQuote("dq", ["X"], meta, d_bp=20, hold_s=30, notional=100.0)
+    lab = Lab(ct, tick, {"X": 1.0}, [dq])
+    t = 0
+    for k in range(300):                                    # OKX and Binance both at 100.00 / 100.02
+        t = k * 10 * MS
+        lab.feed((t, "B", "X", 100.0, 5.0, 100.02, 5.0, 0))
+        lab.feed((t + 1, "X", "X", 100.0, 5.0, 100.02, 5.0, 0))
+    bids = [o for o in dq.sx.open_orders("X") if o.side > 0]
+    assert len(bids) == 1 and bids[0].px == pytest.approx(99.80)       # floor(100.01 x 0.998 = 99.80998)
+    t += 100 * MS
+    lab.feed((t, "T", "X", 99.7, 2.0, -1, 0.0, 0))          # OKX-only dump prints through our bid
+    assert dq.sx.p("X").qty == pytest.approx(1.0)
+    t += 50 * MS
+    lab.feed((t, "B", "X", 99.7, 5.0, 99.8, 5.0, 0))        # exit order (at fair, 100.01) arrives: deep resting sell
+    t += 50 * MS
+    lab.feed((t, "T", "X", 100.02, 1.0, 1, 0.0, 0))         # snaps back through it
+    assert dq.sx.p("X").qty == pytest.approx(0.0)
+    assert dq.sx.equity(lab.books)["X"] == pytest.approx(100.01 - 99.80 - (99.80 + 100.01) * MAKER)
+
+
+def test_tick_rounding_is_float_safe():
+    from moneymachine.mslab.strategies import ce, fl
+    assert fl(100.01, 0.01) == 100.01 and ce(100.01, 0.01) == 100.01
+    assert fl(0.30000000000000004, 0.1) == 0.3 and ce(0.29999999999999993, 0.1) == 0.3
+    assert fl(99.80998, 0.01) == 99.80 and ce(99.80002, 0.01) == 99.81

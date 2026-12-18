@@ -119,6 +119,19 @@ def fmt(ev: tuple) -> str:
     return "\t".join(str(x) for x in ev) + "\n"
 
 
+def lines(path: str):
+    """Lines of a gzip event file; stops quietly at the end of a file that is still being written."""
+    import gzip
+    import zlib
+    try:
+        with gzip.open(path, "rt") as f:
+            for line in f:
+                if line.endswith("\n"):
+                    yield line
+    except (EOFError, zlib.error, OSError):
+        return
+
+
 def parse(line: str) -> tuple:
     p = line.rstrip("\n").split("\t")
     return (int(p[0]), p[1], p[2], float(p[3]), float(p[4]), float(p[5]), float(p[6]), int(p[7]))

@@ -23,7 +23,7 @@ import traceback
 
 from moneymachine.mslab import strategies as S
 from moneymachine.mslab.core import Lab
-from moneymachine.mslab.feed import binance_feed, fmt, okx_feed, parse, universe
+from moneymachine.mslab.feed import binance_feed, fmt, lines, okx_feed, parse, universe
 
 log = logging.getLogger("mslab")
 KEEP_H = 48
@@ -169,16 +169,15 @@ def replay(args) -> dict:
     t0, n = time.time(), 0
     first = last = None
     for p in files:
-        with gzip.open(p, "rt") as f:
-            for line in f:
-                try:
-                    ev = parse(line)
-                except (ValueError, IndexError):
-                    continue
-                lab.feed(ev)
-                n += 1
-                first = first or ev[0]
-                last = ev[0]
+        for line in lines(p):
+            try:
+                ev = parse(line)
+            except (ValueError, IndexError):
+                continue
+            lab.feed(ev)
+            n += 1
+            first = first or ev[0]
+            last = ev[0]
     hours = (last - first) / 3.6e12 if first else 0
     res = {"batch": args.batch, "files": len(files), "events": n, "hours": round(hours, 2),
            "secs": round(time.time() - t0, 1), "lat": [args.lat_out, args.lat_in], "dead": sorted(lab.dead),

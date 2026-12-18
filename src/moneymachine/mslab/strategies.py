@@ -26,13 +26,22 @@ NOTIONAL = 10.0
 S = 1_000_000_000
 
 
+def fl(x: float, tick: float) -> float:
+    """Largest tick multiple <= x, safe against float error (100.01 / 0.01 = 10000.999...)."""
+    return round(math.floor(x / tick + 1e-9) * tick, 12)
+
+
+def ce(x: float, tick: float) -> float:
+    return round(math.ceil(x / tick - 1e-9) * tick, 12)
+
+
 class Meta:
     def __init__(self, ct: dict, tick: dict, lot: dict, minsz: dict):
         self.ct, self.tick, self.lot, self.minsz = ct, tick, lot, minsz
 
     def size(self, inst: str, px: float) -> float:
         raw = NOTIONAL / (px * self.ct[inst])
-        lots = max(self.minsz[inst], math.floor(raw / self.lot[inst]) * self.lot[inst])
+        lots = max(self.minsz[inst], fl(raw, self.lot[inst]))
         return round(lots, 10)
 
 
@@ -218,7 +227,7 @@ class LeadLag(Strategy):
             fair = self.fv.fair(inst, self.lab.xbooks.get(inst))
             if self.exit == "maker" and fair is not None:
                 tick = self.meta.tick[inst]
-                target = math.floor(fair / tick) * tick if qty > 0 else math.ceil(fair / tick) * tick
+                target = fl(fair, tick) if qty > 0 else ce(fair, tick)
                 self.exit_oid[inst] = self.sx.place(t, inst, -1 if qty > 0 else 1, abs(qty), target, "post", "ll_out")
 
     def on_reject(self, t, o):
@@ -258,10 +267,10 @@ class LiqCatch(Strategy):
         tick = self.meta.tick[inst]
         q = self.meta.size(inst, b.mid)
         if side < 0:      # longs liquidated by sell orders: catch below
-            p = math.floor(b.bid * (1 - self.x) / tick) * tick
+            p = fl(b.bid * (1 - self.x), tick)
             oid = self.sx.place(t, inst, 1, q, p, "post", "liq_in")
         else:
-            p = math.ceil(b.ask * (1 + self.x) / tick) * tick
+            p = ce(b.ask * (1 + self.x), tick)
             oid = self.sx.place(t, inst, -1, q, p, "post", "liq_in")
         if oid is not None:
             self.bait[inst] = (oid, t)
@@ -272,7 +281,7 @@ class LiqCatch(Strategy):
             self.bait.pop(inst, None)
             self.fill_px[inst], self.fill_t[inst] = px, t
             tick = self.meta.tick[inst]
-            tp = math.ceil(px * (1 + self.y) / tick) * tick if o.side > 0 else math.floor(px * (1 - self.y) / tick) * tick
+            tp = ce(px * (1 + self.y), tick) if o.side > 0 else fl(px * (1 - self.y), tick)
             self.sx.place(t, inst, -o.side, abs(self.sx.p(inst).qty), tp, "post", "liq_tp")
 
     def on_reject(self, t, o):
@@ -323,7 +332,7 @@ class WickNet(Strategy):
     def _size(self, inst, px):
         raw = self.notional / (px * self.meta.ct[inst])
         lot = self.meta.lot[inst]
-        return round(max(self.meta.minsz[inst], math.floor(raw / lot) * lot), 10)
+        return round(max(self.meta.minsz[inst], fl(raw, lot)), 10)
 
     def on_book(self, t, inst, b):
         m = b.mid
@@ -356,7 +365,7 @@ class WickNet(Strategy):
                 oid = self.net[inst][side]
                 if oid is not None:
                     self.sx.cancel(t, oid)
-                px = math.floor(r * (1 - self.level) / tick) * tick if side > 0 else math.ceil(r * (1 + self.level) / tick) * tick
+                px = fl(r * (1 - self.level), tick) if side > 0 else ce(r * (1 + self.level), tick)
                 self.net[inst][side] = self.sx.place(t, inst, side, self._size(inst, px), px, "post", "wn_in")
             self.net_ref[inst] = r
 
@@ -373,7 +382,7 @@ class WickNet(Strategy):
         self.entry[inst] = (px, t, r)
         tick = self.meta.tick[inst]
         tp = px + self.tp_frac * (r - px)
-        tp = math.ceil(tp / tick) * tick if o.side > 0 else math.floor(tp / tick) * tick
+        tp = ce(tp, tick) if o.side > 0 else fl(tp, tick)
         self.sx.place(t, inst, -o.side, abs(self.sx.p(inst).qty), tp, "post", "wn_tp")
 
     def on_reject(self, t, o):
@@ -384,6 +393,116 @@ class WickNet(Strategy):
             qty = self.sx.p(o.inst).qty
             if abs(qty) > 1e-12:            # price already past the target: take it now
                 self.sx.place(t, o.inst, -1 if qty > 0 else 1, abs(qty), None, "ioc", "wn_flat")
+
+
+class DeepQuote(Strategy):
+    """Post-only orders d bp either side of the Binance-implied fair price; fills only when OKX alone is pushed that far.
+
+    A print far from a Binance price that has not moved is a local liquidity hole (forced or clumsy flow) that should
+    close; a print that follows Binance is information. After a fill: resting exit at the fair price (post-only; if it
+    would cross, the market is already there, so IOC), IOC after hold_s, stop if fair moves 2d against.
+    Instruments with a median spread below min_spread_bp (measured live, EMA) are skipped.
+    """
+
+    def __init__(self, name, insts, meta: Meta, d_bp=10.0, hold_s=30.0, min_spread_bp=0.0, notional=10.0):
+        super().__init__(insts)
+        self.name, self.meta, self.d, self.hold, self.min_sp = name, meta, d_bp / 1e4, hold_s * S, min_spread_bp
+        self.notional = notional
+        self.fv = FairValue()
+        self.q: dict[str, dict[int, int | None]] = {i: {1: None, -1: None} for i in insts}
+        self.qpx: dict[str, dict[int, float]] = {i: {} for i in insts}
+        self.pos_t: dict[str, int] = {}
+        self.pos_fair: dict[str, float] = {}
+        self.sp: dict[str, float] = {}
+        self.exiting: set[str] = set()
+
+    def _size(self, inst, px):
+        raw = self.notional / (px * self.meta.ct[inst])
+        lot = self.meta.lot[inst]
+        return round(max(self.meta.minsz[inst], fl(raw, lot)), 10)
+
+    def _flat(self, t, inst, qty):
+        if inst in self.exiting:
+            return
+        for o in self.sx.open_orders(inst):
+            self.sx.cancel(t, o.oid)
+        self.sx.place(t, inst, -1 if qty > 0 else 1, abs(qty), None, "ioc", "dq_flat")
+        self.exiting.add(inst)
+
+    def _update(self, t, inst):
+        b, x = self.lab.books.get(inst), self.lab.xbooks.get(inst)
+        fair = self.fv.fair(inst, x)
+        if fair is None or b is None or math.isnan(b.bid):
+            return
+        qty = self.sx.p(inst).qty
+        if abs(qty) > 1e-12:
+            f0 = self.pos_fair.get(inst, fair)
+            adverse = (qty > 0 and fair < f0 * (1 - 2 * self.d)) or (qty < 0 and fair > f0 * (1 + 2 * self.d))
+            if adverse or t - self.pos_t.get(inst, t) > self.hold:
+                self._flat(t, inst, qty)
+            return
+        self.exiting.discard(inst)
+        if self.sp.get(inst, 0.0) < self.min_sp:
+            for side in (1, -1):
+                oid = self.q[inst][side]
+                if oid is not None:
+                    self.sx.cancel(t, oid)
+                    self.q[inst][side] = None
+            return
+        tick = self.meta.tick[inst]
+        for side in (1, -1):
+            want = fl(fair * (1 - self.d), tick) if side > 0 else ce(fair * (1 + self.d), tick)
+            if side > 0:
+                want = min(want, b.ask - tick)          # stay passive
+            else:
+                want = max(want, b.bid + tick)
+            oid = self.q[inst][side]
+            live = oid is not None and oid in self.sx.book.get(inst, {})
+            cur = self.qpx[inst].get(side)
+            if live and cur is not None and abs(want - cur) < max(tick * 0.5, fair * self.d / 4):
+                continue
+            if live:
+                self.sx.cancel(t, oid)
+            self.q[inst][side] = self.sx.place(t, inst, side, self._size(inst, want), want, "post", "dq_in")
+            self.qpx[inst][side] = want
+
+    def on_book(self, t, inst, b):
+        self.fv.update(t, inst, b, self.lab.xbooks.get(inst))
+        sp = (b.ask - b.bid) / b.mid * 1e4
+        self.sp[inst] = sp if inst not in self.sp else self.sp[inst] + 0.001 * (sp - self.sp[inst])
+        self._update(t, inst)
+
+    def on_xbook(self, t, inst, b):
+        self.fv.update(t, inst, self.lab.books.get(inst), b)
+        self._update(t, inst)
+
+    def on_fill(self, t, o, px, sz, maker):
+        inst = o.inst
+        if o.tag != "dq_in":
+            return
+        other = self.q[inst][-o.side]
+        if other is not None:
+            self.sx.cancel(t, other)
+        self.q[inst] = {1: None, -1: None}
+        fair = self.fv.fair(inst, self.lab.xbooks.get(inst)) or px
+        self.pos_t[inst], self.pos_fair[inst] = t, fair
+        tick = self.meta.tick[inst]
+        tp = fl(fair, tick) if o.side > 0 else ce(fair, tick)
+        self.sx.place(t, inst, -o.side, abs(self.sx.p(inst).qty), tp, "post", "dq_tp")
+
+    def on_reject(self, t, o):
+        if o.tag == "dq_in" and self.q[o.inst].get(o.side) == o.oid:
+            self.q[o.inst][o.side] = None
+        elif o.tag == "dq_tp":
+            qty = self.sx.p(o.inst).qty
+            if abs(qty) > 1e-12:
+                self._flat(t, o.inst, qty)
+
+    def on_timer(self, t):
+        for inst in self.insts:
+            qty = self.sx.p(inst).qty
+            if abs(qty) > 1e-12 and t - self.pos_t.get(inst, t) > self.hold:
+                self._flat(t, inst, qty)
 
 
 def batch1(meta: Meta, alts: list[str], controls: list[str]) -> list[Strategy]:
@@ -403,4 +522,14 @@ def batch1(meta: Meta, alts: list[str], controls: list[str]) -> list[Strategy]:
     ]
 
 
-BATCHES = {"batch1": batch1}
+def explore_dq(meta: Meta, alts: list[str], controls: list[str]) -> list[Strategy]:
+    """Replay-only grid (exploration): depth x hold x spread filter."""
+    out = []
+    for d in (5, 10, 20, 35):
+        for h in (5, 30):
+            for sp in (0, 5):
+                out.append(DeepQuote(f"dq_d{d}_h{h}_s{sp}", alts, meta, d_bp=d, hold_s=h, min_spread_bp=sp))
+    return out
+
+
+BATCHES = {"batch1": batch1, "explore_dq": explore_dq}

@@ -528,6 +528,8 @@ class FundingPayer(Strategy):
     def on_settled(self, t, inst, rate, t_settle_ms):
         if abs(rate) >= self.min_abs and abs(self.sx.p(inst).qty) < 1e-12:
             self.todo[inst] = (t_settle_ms * 1_000_000 + self.delay, 1 if rate > 0 else -1)
+            if self.delay == 0:                              # flow-mode settlement: act on the burst itself
+                self._act(t, inst)
 
     def _act(self, t, inst):
         job = self.todo.get(inst)
@@ -587,10 +589,14 @@ class FundingReceiver(Strategy):
     def on_settled(self, t, inst, rate, t_settle_ms):
         if abs(self.sx.p(inst).qty) > 1e-12:
             self.exit_at[inst] = t_settle_ms * 1_000_000 + self.exit
+            if self.exit == 0:                               # flow-mode settlement: leave on the burst itself
+                qty = self.sx.p(inst).qty
+                self.sx.place(t, inst, -1 if qty > 0 else 1, abs(qty), None, "ioc", "fr_out")
+                self.exit_at[inst] = t + S
 
     def on_timer(self, t):
         for inst, (rate, ts) in self.next.items():
-            if (abs(rate) >= self.min_abs and ts - self.lead <= t < ts - self.lead + 30 * S
+            if (abs(rate) >= self.min_abs and ts - self.lead <= t < min(ts - self.lead + 30 * S, ts)
                     and self.done.get(inst) != ts and abs(self.sx.p(inst).qty) < 1e-12):
                 b = self.lab.books.get(inst)
                 if b is None or math.isnan(b.bid):
@@ -606,6 +612,54 @@ class FundingReceiver(Strategy):
                     self.sx.place(t, inst, -1 if qty > 0 else 1, abs(qty), None, "ioc", "fr_out")
                     self.exit_at[inst] = t + S              # re-check in a second (partial fills)
                 else:
+                    del self.exit_at[inst]
+
+
+class FundingWindow(Strategy):
+    """Hold one side only inside a window BEFORE a settlement with |rate| >= min_abs, flat before it: no funding
+    either way, whatever OKX's snapshot rule. side="recv": the receiving side (rate > 0: short); "pay": the paying side.
+    Why (3 months, 77 perps, |rate| >= 0.3%, receiver-signed minute returns): T-5..T-1 min +27.1 +- 7.4 bp (median
+    +10.8, halves +33 / +21); T-1 min..T -19.8 +- 3.3 bp (win 36%, halves -14 / -26, without the top 3 coins -29.5).
+    Entry IOC capped cap_bp through the touch at T + start_s; exit IOC at T + end_s (< 0), retried until flat.
+    """
+
+    def __init__(self, name, insts, meta: Meta, side="pay", min_abs=0.003, start_s=-60.0, end_s=-1.0, cap_bp=30.0,
+                 notional=10.0):
+        super().__init__(insts)
+        assert side in ("pay", "recv") and start_s < end_s < 0
+        self.name, self.meta, self.side, self.min_abs = name, meta, side, min_abs
+        self.start, self.end, self.cap, self.notional = int(start_s * S), int(end_s * S), cap_bp / 1e4, notional
+        self.next: dict[str, tuple[float, int]] = {}
+        self.done: dict[str, int] = {}
+        self.exit_at: dict[str, int] = {}
+
+    def _size(self, inst, px):
+        raw = self.notional / (px * self.meta.ct[inst])
+        return round(max(self.meta.minsz[inst], fl(raw, self.meta.lot[inst])), 10)
+
+    def on_funding(self, t, inst, rate, t_settle_ms, t_next_ms):
+        self.next[inst] = (rate, t_settle_ms * 1_000_000)
+
+    def on_timer(self, t):
+        for inst, (rate, ts) in self.next.items():
+            if (abs(rate) >= self.min_abs and ts + self.start <= t < min(ts + self.start + 30 * S, ts + self.end)
+                    and self.done.get(inst) != ts and abs(self.sx.p(inst).qty) < 1e-12):
+                b = self.lab.books.get(inst)
+                if b is None or math.isnan(b.bid):
+                    continue
+                pay = 1 if rate > 0 else -1                  # rate > 0: longs pay
+                side = pay if self.side == "pay" else -pay
+                px = b.ask * (1 + self.cap) if side > 0 else b.bid * (1 - self.cap)
+                self.sx.place(t, inst, side, self._size(inst, b.mid), px, "ioc", "fw_in")
+                self.done[inst] = ts
+                self.exit_at[inst] = ts + self.end
+        for inst, ex in list(self.exit_at.items()):
+            if t >= ex:
+                qty = self.sx.p(inst).qty
+                if abs(qty) > 1e-12:
+                    if not any(o.tag == "fw_out" for o in self.sx.open_orders(inst)):
+                        self.sx.place(t, inst, -1 if qty > 0 else 1, abs(qty), None, "ioc", "fw_out")
+                elif not self.sx.open_orders(inst):
                     del self.exit_at[inst]
 
 
@@ -657,4 +711,23 @@ def batch2(meta: Meta, alts: list[str], controls: list[str]) -> list[Strategy]:
     ]
 
 
-BATCHES = {"batch1": batch1, "batch2": batch2, "explore_dq": explore_dq}
+def batch3(meta: Meta, alts: list[str], controls: list[str]) -> list[Strategy]:
+    """Funding flows without depending on OKX's snapshot instant: run in a lab whose settlements charge positions when
+    the contract was evidently processed (snapshot="flow"), so a payer entering before that pays and a receiver
+    leaving before that forfeits."""
+    allx = controls + alts
+    return [
+        FundingPayer("fs_030_h60", allx, meta, min_abs=0.003, delay_s=0.0, hold_s=60),
+        FundingPayer("fs_030_h300", allx, meta, min_abs=0.003, delay_s=0.0, hold_s=300),
+        FundingPayer("fs_010_h60", allx, meta, min_abs=0.001, delay_s=0.0, hold_s=60),
+        FundingPayer("fs2_030_h60", allx, meta, min_abs=0.003, delay_s=2.0, hold_s=60),
+        FundingReceiver("frs_030_l300", allx, meta, min_abs=0.003, lead_s=300, exit_s=0.0),
+        FundingReceiver("frs_030_l10", allx, meta, min_abs=0.003, lead_s=10, exit_s=0.0),
+        FundingWindow("fw_recv_030_300_60", allx, meta, side="recv", min_abs=0.003, start_s=-300, end_s=-60),
+        FundingWindow("fw_pay_030_60_1", allx, meta, side="pay", min_abs=0.003, start_s=-60, end_s=-1),
+    ]
+
+
+SNAPSHOT = {"batch3": "flow"}      # batches not listed settle at T
+
+BATCHES = {"batch1": batch1, "batch2": batch2, "batch3": batch3, "explore_dq": explore_dq}

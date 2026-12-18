@@ -283,7 +283,22 @@ class Lab:
     """Feeds events, in local-time order, to the simulated exchanges and the strategies."""
 
     def __init__(self, ct_val: dict[str, float], tick: dict[str, float], lot: dict[str, float],
-                 strategies: list[Strategy], timer_ms: int = 100, **sx_kw):
+                 strategies: list[Strategy], timer_ms: int = 100, snapshot: str = "T", flow_mult: float = 5.0,
+                 flow_min_usd: float = 1000.0, flow_win_ms: int = 50, flow_fallback_ms: int = 2000, **sx_kw):
+        """snapshot: when a settlement charges positions.
+          "T":    at the funding time itself (what batch 2 was registered with).
+          "flow": when OKX evidently processed the contract: the first flow_win_ms window after T whose net taker
+                  notional in the receivers' exit direction exceeds max(flow_mult x its mean |net| per window over
+                  T-5 s..T-0.5 s, flow_min_usd); at T + flow_fallback_ms at the latest. Positions opened after T but
+                  before that pay; positions closed before it receive nothing (OKX: "you're obligated to pay or
+                  receive the funding fee if you hold open positions at the point of fee assessment"; demo bills
+                  0.25-0.9 s after T; the 18:00 O settlement: latecomers escaping for 100 ms, receivers leaving
+                  together at +200 ms). on_settled then reports that moment, not T."""
+        assert snapshot in ("T", "flow")
+        self.snapshot, self.flow_mult, self.flow_min = snapshot, flow_mult, flow_min_usd
+        self.flow_win, self.flow_fallback = flow_win_ms * 1_000_000, flow_fallback_ms * 1_000_000
+        self.fwin: dict[str, list[tuple[int, float]]] = {}    # inst -> (t, signed USD) trades from T-5 s
+        self.fbase: dict[str, tuple[int, float]] = {}         # inst -> (settlement ns, baseline |net| per window)
         self.ct, self.tick, self.lot = ct_val, tick, lot
         self.books: dict[str, Book] = {}
         self.xbooks: dict[str, Book] = {}
@@ -319,8 +334,12 @@ class Lab:
         self.t = t
         self.events += 1
         fs = self.funding.get(inst)                          # settle first: positions as they were at the settlement
-        if fs is not None and t >= fs[1] and self.settled.get(inst) != fs[1]:
-            self._settle(t, inst, fs[0], fs[1])
+        if fs is not None and self.settled.get(inst) != fs[1]:
+            if self.snapshot == "T":
+                if t >= fs[1]:
+                    self._settle(t, inst, fs[0], fs[1])
+            elif kind == "T" and t >= fs[1] - 5_000_000_000:
+                self._flow(t, inst, ev, fs)
         if kind == "B":
             b = self.books.get(inst)
             if b is None:
@@ -333,6 +352,9 @@ class Lab:
             b.bid, b.bsz, b.ask, b.asz, b.t = ev[3], ev[4], ev[5], ev[6], t
         elif kind == "F":
             ts_ns = int(ev[4]) * 1_000_000
+            old = self.funding.get(inst)                     # flow mode: a push for the next period while the last
+            if old is not None and old[1] != ts_ns and t >= old[1] and self.settled.get(inst) != old[1]:
+                self._settle(t, inst, old[0], old[1])        # one still waits for its burst: settle that one now
             if self.settled.get(inst) != ts_ns:
                 self.funding[inst] = (ev[3], ts_ns)
         for s in tuple(self.by_inst.get(inst, ())):
@@ -358,7 +380,8 @@ class Lab:
                 self._kill(s)
         if t >= self.next_timer:
             for i, (rate, ts_ns) in list(self.funding.items()):
-                if t >= ts_ns and self.settled.get(i) != ts_ns:
+                due = ts_ns if self.snapshot == "T" else ts_ns + self.flow_fallback
+                if t >= due and self.settled.get(i) != ts_ns:
                     self._settle(t, i, rate, ts_ns)
             self.next_timer = t + self.timer_ns
             for s in tuple(self.live):
@@ -368,16 +391,42 @@ class Lab:
                 except Exception:   # noqa: BLE001
                     self._kill(s)
 
+    def _flow(self, t: int, inst: str, ev: tuple, fs: tuple[float, int]) -> None:
+        rate, ts = fs
+        payer = 1 if rate > 0 else -1                        # the receivers leave on the payers' side
+        w = self.fwin.setdefault(inst, [])
+        w.append((t, ev[3] * ev[4] * self.ct.get(inst, 1.0) * (1.0 if int(ev[5]) == payer else -1.0)))
+        if t < ts:
+            if w[0][0] < ts - 5_000_000_000:
+                w[:] = [z for z in w if z[0] >= ts - 5_000_000_000]
+            return
+        base = self.fbase.get(inst)
+        if base is None or base[0] != ts:
+            bins: dict[int, float] = {}
+            lo = ts - 5_000_000_000
+            for tt, u in w:
+                if lo <= tt < ts - 500_000_000:
+                    k = (tt - lo) // self.flow_win
+                    bins[k] = bins.get(k, 0.0) + u
+            nb = max(1, 4_500_000_000 // self.flow_win)
+            base = self.fbase[inst] = (ts, sum(abs(v) for v in bins.values()) / nb)
+            w[:] = [z for z in w if z[0] >= ts]
+        net = sum(u for tt, u in w if tt > t - self.flow_win)
+        if net > max(self.flow_mult * base[1], self.flow_min):
+            self._settle(t, inst, rate, ts)
+
     def _settle(self, t: int, inst: str, rate: float, ts_ns: int) -> None:
         self.settled[inst] = ts_ns
+        self.fwin.pop(inst, None)
         b = self.books.get(inst)
         if b is None or math.isnan(b.bid):
             return
+        at = ts_ns if self.snapshot == "T" else t            # the moment positions are charged
         for s in tuple(self.by_inst.get(inst, ())):
             try:
-                s.sx.advance(ts_ns, self.books, inst)        # orders that reached the exchange before the settlement
+                s.sx.advance(at, self.books, inst)           # orders that reached the exchange before the settlement
                 s.sx.settle_funding(inst, rate, b.mid)
-                s.on_settled(t, inst, rate, ts_ns // 1_000_000)
+                s.on_settled(t, inst, rate, at // 1_000_000)
             except Exception:       # noqa: BLE001
                 self._kill(s)
 

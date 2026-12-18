@@ -46,8 +46,16 @@ def build(u: list[dict], batch: str, lat_out: float, lat_in: float):
     minsz = {x["inst"]: x["minsz"] for x in u}
     meta = S.Meta(ct, tick, lot, minsz)
     strats = S.BATCHES[batch](meta, [x["inst"] for x in u], [])
-    lab = Lab(ct, tick, lot, strats, lat_out_ms=lat_out, lat_in_ms=lat_in)
+    lab = Lab(ct, tick, lot, strats, lat_out_ms=lat_out, lat_in_ms=lat_in, snapshot=S.SNAPSHOT.get(batch, "T"))
     return lab
+
+
+def build_all(u: list[dict], batches: str, lat_out: float, lat_in: float) -> list[tuple[str, Lab]]:
+    """--batch a,b: one lab per batch (each with its own snapshot rule), all fed the same events."""
+    out = [(b, build(u, b, lat_out, lat_in)) for b in batches.split(",") if b and b != "none"]
+    names = [s.name for _, lab in out for s in lab.strategies]
+    assert len(names) == len(set(names)), "strategy names must be unique across batches"
+    return out
 
 
 class Writer:
@@ -79,10 +87,10 @@ class Writer:
 
 
 class Reporter:
-    def __init__(self, out: str, lab: Lab, run_id: str, batch: str):
+    def __init__(self, out: str, labs: list[tuple[str, Lab]], run_id: str):
         self.dir = os.path.join(out, "sim")
         os.makedirs(self.dir, exist_ok=True)
-        self.lab, self.run_id, self.batch = lab, run_id, batch
+        self.labs, self.run_id = labs, run_id
         self.next = 0
         fills = os.path.join(self.dir, "fills.csv")
         new = not os.path.exists(fills)
@@ -94,33 +102,34 @@ class Reporter:
         if t < self.next and not force:
             return
         self.next = t + 60_000_000_000
-        summ = self.lab.summary()
         with open(os.path.join(self.dir, "summary.jsonl"), "a") as f:
-            for name, v in summ.items():
-                inv = 0.0
-                for inst, p in v["per_inst"].items():
-                    b = self.lab.books.get(inst)
-                    if b is not None:
-                        inv += abs(p["qty"]) * self.lab.ct[inst] * b.mid
-                f.write(json.dumps({"run_id": self.run_id, "batch": self.batch, "t": t, "strategy": name,
-                                    "pnl": round(v["pnl"], 6), "fees": round(v["fees"], 6),
-                                    "funding": round(v.get("funding", 0.0), 6), "volume": round(v["volume"], 2),
-                                    "fills": v["fills"], "inv_usd": round(inv, 2),
-                                    "dead": name in self.lab.dead}) + "\n")
-        for s in self.lab.strategies:
-            for (t0, inst, side, px, sz, maker, tag) in s.sx.fills:
-                self.ff.write(f"{self.run_id},{s.name},{t0},{inst},{side},{px},{sz},{int(maker)},{tag}\n")
-            s.sx.fills.clear()
+            for batch, lab in self.labs:
+                for name, v in lab.summary().items():
+                    inv = 0.0
+                    for inst, p in v["per_inst"].items():
+                        b = lab.books.get(inst)
+                        if b is not None:
+                            inv += abs(p["qty"]) * lab.ct[inst] * b.mid
+                    f.write(json.dumps({"run_id": self.run_id, "batch": batch, "t": t, "strategy": name,
+                                        "pnl": round(v["pnl"], 6), "fees": round(v["fees"], 6),
+                                        "funding": round(v.get("funding", 0.0), 6), "volume": round(v["volume"], 2),
+                                        "fills": v["fills"], "inv_usd": round(inv, 2),
+                                        "dead": name in lab.dead}) + "\n")
+        for _, lab in self.labs:
+            for s in lab.strategies:
+                for (t0, inst, side, px, sz, maker, tag) in s.sx.fills:
+                    self.ff.write(f"{self.run_id},{s.name},{t0},{inst},{side},{px},{sz},{int(maker)},{tag}\n")
+                s.sx.fills.clear()
         self.ff.flush()
 
 
 async def live(args) -> None:
     u = load_universe(args.out, args.refresh_universe)
     insts = [x["inst"] for x in u]
-    lab = build(u, args.batch, args.lat_out, args.lat_in) if args.batch != "none" else None
+    labs = build_all(u, args.batch, args.lat_out, args.lat_in)
     run_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     w = Writer(args.out)
-    rep = Reporter(args.out, lab, run_id, args.batch) if lab else None
+    rep = Reporter(args.out, labs, run_id) if labs else None
     log.info("run %s: %d instruments, batch %s", run_id, len(insts), args.batch)
     stop = asyncio.Event()
     n = [0]
@@ -128,8 +137,9 @@ async def live(args) -> None:
     def emit(ev):
         w.write(ev)
         n[0] += 1
-        if lab is not None:
-            lab.feed(ev)
+        if labs:
+            for _, lab in labs:
+                lab.feed(ev)
             rep.tick(ev[0])
 
     loop = asyncio.get_running_loop()
@@ -161,7 +171,7 @@ async def live(args) -> None:
 
 def replay(args) -> dict:
     u = load_universe(args.out)
-    lab = build(u, args.batch, args.lat_out, args.lat_in)
+    labs = build_all(u, args.batch, args.lat_out, args.lat_in)
     files = sorted(glob.glob(os.path.join(args.out, "ev", "ev_*.tsv.gz")))
     if args.frm:
         files = [f for f in files if os.path.basename(f)[3:14] >= args.frm.replace("-", "").replace("T", "_")[:11]]
@@ -175,14 +185,16 @@ def replay(args) -> dict:
                 ev = parse(line)
             except (ValueError, IndexError):
                 continue
-            lab.feed(ev)
+            for _, lab in labs:
+                lab.feed(ev)
             n += 1
             first = first or ev[0]
             last = ev[0]
     hours = (last - first) / 3.6e12 if first else 0
     res = {"batch": args.batch, "files": len(files), "events": n, "hours": round(hours, 2),
-           "secs": round(time.time() - t0, 1), "lat": [args.lat_out, args.lat_in], "dead": sorted(lab.dead),
-           "strategies": lab.summary()}
+           "secs": round(time.time() - t0, 1), "lat": [args.lat_out, args.lat_in],
+           "dead": sorted(d for _, lab in labs for d in lab.dead),
+           "strategies": {k: v for _, lab in labs for k, v in lab.summary().items()}}
     return res
 
 

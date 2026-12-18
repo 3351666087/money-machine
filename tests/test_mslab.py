@@ -256,3 +256,94 @@ def test_funding_receiver_collects_and_leaves_after_settlement():
     ins = [x for x in fr.sx.fills if x[6] == "fr_in"]
     outs = [x for x in fr.sx.fills if x[6] == "fr_out"]
     assert ins[0][2] == 1 and ins[0][0] < 3000 * MS <= outs[0][0]
+
+
+class Shot(Strategy):
+    """IOC market orders at fixed times; records when settlements reach it."""
+    name = "shot"
+
+    def __init__(self, plan):
+        super().__init__(["X"])
+        self.plan = list(plan)                                  # (t_ns, side, size)
+        self.settled_at = []
+
+    def on_timer(self, t):
+        while self.plan and t >= self.plan[0][0]:
+            _, side, sz = self.plan.pop(0)
+            self.sx.place(t, "X", side, sz, None, "ioc", "shot")
+
+    def on_settled(self, t, inst, rate, t_settle_ms):
+        self.settled_at.append(t_settle_ms)
+
+
+def _run_settlement(snapshot, plan, burst_at_ms=300, burst=True):
+    """Settlement at T = 1 s with rate -0.5% (shorts pay longs, receivers = longs leave by selling).
+    Quiet small trades before T, then (optionally) a burst of sells worth $2,000 at T + burst_at_ms."""
+    st = Shot(plan)
+    lab = Lab({"X": 1.0}, {"X": 0.01}, {"X": 1.0}, [st], snapshot=snapshot)
+    lab.feed((0, "F", "X", -0.005, 1000.0, 5000.0, 0.0, 0))
+    for k in range(1, 80):                                      # 0..4 s, one book update and one tiny trade per 50 ms
+        t = k * 50 * MS
+        lab.feed((t, "B", "X", 100.0, 10.0, 100.02, 10.0, 0))
+        lab.feed((t + MS, "T", "X", 100.0, 0.1, 1 if k % 2 else -1, 0.0, 0))
+        if burst and t == (1000 + burst_at_ms) * MS:
+            for j in range(4):
+                lab.feed((t + (2 + j) * MS, "T", "X", 100.0, 5.0, -1, 0.0, 0))
+    return st
+
+
+def test_flow_snapshot_a_payer_entering_before_the_burst_pays():
+    plan = [(1050 * MS, -1, 1.0)]                               # short (the paying side) 50 ms after T
+    flow = _run_settlement("flow", plan)
+    assert flow.sx.p("X").qty == pytest.approx(-1.0)
+    assert flow.sx.p("X").funding == pytest.approx(-1.0 * 100.01 * 0.005)
+    assert flow.settled_at and 1300 <= flow.settled_at[0] < 1360    # charged at the burst, not at T
+    at_t = _run_settlement("T", plan)
+    assert at_t.sx.p("X").funding == 0 and at_t.settled_at == [1000]
+
+
+def test_flow_snapshot_a_receiver_leaving_before_the_burst_forfeits():
+    plan = [(500 * MS, +1, 1.0), (1050 * MS, -1, 1.0)]          # long before T, out 50 ms after T
+    flow = _run_settlement("flow", plan)
+    assert flow.sx.p("X").qty == pytest.approx(0.0) and flow.sx.p("X").funding == 0
+    at_t = _run_settlement("T", plan)
+    assert at_t.sx.p("X").funding == pytest.approx(1.0 * 100.01 * 0.005)
+
+
+def test_flow_snapshot_falls_back_two_seconds_after_T():
+    st = _run_settlement("flow", [(500 * MS, +1, 1.0)], burst=False)
+    assert st.settled_at and 3000 <= st.settled_at[0] <= 3101
+    assert st.sx.p("X").funding == pytest.approx(1.0 * 100.01 * 0.005)
+
+
+def test_flow_payer_with_no_delay_enters_on_the_burst():
+    from moneymachine.mslab import strategies as S
+    meta = S.Meta({"X": 1.0}, {"X": 0.01}, {"X": 1.0}, {"X": 1.0})
+    fp = S.FundingPayer("fs", ["X"], meta, min_abs=0.003, delay_s=0.0, hold_s=60, notional=100.0)
+    lab = Lab({"X": 1.0}, {"X": 0.01}, {"X": 1.0}, [fp], snapshot="flow")
+    lab.feed((0, "F", "X", -0.005, 1000.0, 5000.0, 0.0, 0))
+    for k in range(1, 60):
+        t = k * 50 * MS
+        lab.feed((t, "B", "X", 100.0, 10.0, 100.02, 10.0, 0))
+        lab.feed((t + MS, "T", "X", 100.0, 0.1, 1 if k % 2 else -1, 0.0, 0))
+        if t == 1300 * MS:
+            for j in range(4):
+                lab.feed((t + (2 + j) * MS, "T", "X", 100.0, 5.0, -1, 0.0, 0))
+    f = [x for x in fp.sx.fills if x[6] == "fp_in"]
+    assert f and 1300 * MS < f[0][0] < 1400 * MS                # the order went out on the burst, filled ~35 ms later
+    assert fp.sx.p("X").qty == pytest.approx(-1.0) and fp.sx.p("X").funding == 0
+
+
+def test_funding_window_is_flat_before_the_settlement():
+    from moneymachine.mslab import strategies as S
+    meta = S.Meta({"X": 1.0}, {"X": 0.01}, {"X": 1.0}, {"X": 1.0})
+    fw = S.FundingWindow("fw", ["X"], meta, side="pay", min_abs=0.003, start_s=-2.0, end_s=-0.5, notional=100.0)
+    lab = Lab({"X": 1.0}, {"X": 0.01}, {"X": 1.0}, [fw])
+    lab.feed((0, "F", "X", -0.005, 3000.0, 7000.0, 0.0, 0))   # settlement at 3 s; rate < 0: shorts pay
+    for k in range(1, 100):
+        lab.feed((k * 50 * MS, "B", "X", 100.0, 10.0, 100.02, 10.0, 0))
+    ins = [x for x in fw.sx.fills if x[6] == "fw_in"]
+    outs = [x for x in fw.sx.fills if x[6] == "fw_out"]
+    assert ins and ins[0][2] == -1 and 1000 * MS <= ins[0][0] < 1200 * MS
+    assert outs and 2500 * MS <= outs[0][0] < 3000 * MS
+    assert fw.sx.p("X").qty == pytest.approx(0.0) and fw.sx.p("X").funding == 0

@@ -1,6 +1,7 @@
 """Live public feeds for the millisecond lab: OKX bbo-tbt + trades + liquidation orders, Binance USDT-M bookTicker.
 
-Events are tuples (t_ns, kind, inst, a, b, c, d, exch_ms); see core.py. Local receive time comes from
+Events are tuples (t_ns, kind, inst, a, b, c, d, exch_ms); see core.py. Funding: (t, "F", inst, rate, fundingTime ms,
+nextFundingTime ms, 0, ts), pushed by OKX every 30-90 s. Local receive time comes from
 time.time_ns() as each websocket message is read. Read-only public data, no keys.
 """
 from __future__ import annotations
@@ -49,6 +50,7 @@ def universe(min_vol_usd: float = 3e6, exclude=("BTC", "ETH")) -> list[dict]:
 
 async def okx_feed(insts: list[str], emit, stop: asyncio.Event) -> None:
     args = [{"channel": "bbo-tbt", "instId": i} for i in insts] + [{"channel": "trades", "instId": i} for i in insts]
+    args += [{"channel": "funding-rate", "instId": i} for i in insts]
     args.append({"channel": "liquidation-orders", "instType": "SWAP"})
     want = set(insts)
     while not stop.is_set():
@@ -76,6 +78,10 @@ async def okx_feed(insts: list[str], emit, stop: asyncio.Event) -> None:
                         for d in data:
                             emit((t, "T", d["instId"], float(d["px"]), float(d["sz"]),
                                   1 if d["side"] == "buy" else -1, 0.0, int(d["ts"])))
+                    elif ch == "funding-rate":
+                        for d in data:
+                            emit((t, "F", d["instId"], float(d["fundingRate"]), float(d["fundingTime"]),
+                                  float(d.get("nextFundingTime") or 0), 0.0, int(d.get("ts") or 0)))
                     elif ch == "liquidation-orders":
                         for d in data:
                             if d.get("instId") not in want:

@@ -505,6 +505,110 @@ class DeepQuote(Strategy):
                 self._flat(t, inst, qty)
 
 
+class FundingPayer(Strategy):
+    """After a settlement with |rate| >= min_abs, take the side that paid funding (rate < 0: short, > 0: long).
+
+    Why: holders of the receiving side stayed through the settlement only to collect, and close right after it; the
+    paying side left before it and comes back after. Both push the price against the receiving side in the minutes
+    after the settlement (3 months of OKX history: about -55 bp in the first minute when |rate| >= 0.3%). Entering
+    after the settlement pays no funding. Entry: IOC at the touch with a cap of cap_bp; exit: IOC after hold_s.
+    """
+
+    def __init__(self, name, insts, meta: Meta, min_abs=0.001, delay_s=0.2, hold_s=60.0, cap_bp=30.0, notional=10.0):
+        super().__init__(insts)
+        self.name, self.meta, self.min_abs = name, meta, min_abs
+        self.delay, self.hold, self.cap, self.notional = int(delay_s * S), int(hold_s * S), cap_bp / 1e4, notional
+        self.todo: dict[str, tuple[int, int]] = {}         # inst -> (entry time ns, side)
+        self.exit_at: dict[str, int] = {}
+
+    def _size(self, inst, px):
+        raw = self.notional / (px * self.meta.ct[inst])
+        return round(max(self.meta.minsz[inst], fl(raw, self.meta.lot[inst])), 10)
+
+    def on_settled(self, t, inst, rate, t_settle_ms):
+        if abs(rate) >= self.min_abs and abs(self.sx.p(inst).qty) < 1e-12:
+            self.todo[inst] = (t_settle_ms * 1_000_000 + self.delay, 1 if rate > 0 else -1)
+
+    def _act(self, t, inst):
+        job = self.todo.get(inst)
+        if job is not None and t >= job[0]:
+            del self.todo[inst]
+            b = self.lab.books.get(inst)
+            if b is None or math.isnan(b.bid):
+                return
+            side = job[1]
+            px = b.ask * (1 + self.cap) if side > 0 else b.bid * (1 - self.cap)
+            self.sx.place(t, inst, side, self._size(inst, b.mid), px, "ioc", "fp_in")
+        ex = self.exit_at.get(inst)
+        if ex is not None and t >= ex:
+            del self.exit_at[inst]
+            qty = self.sx.p(inst).qty
+            if abs(qty) > 1e-12:
+                self.sx.place(t, inst, -1 if qty > 0 else 1, abs(qty), None, "ioc", "fp_out")
+
+    def on_fill(self, t, o, px, sz, maker):
+        if o.tag == "fp_in" and o.inst not in self.exit_at:
+            self.exit_at[o.inst] = t + self.hold
+        elif o.tag == "fp_out":
+            qty = self.sx.p(o.inst).qty
+            if abs(qty) > 1e-12:                           # partial: try again next tick
+                self.exit_at[o.inst] = t
+
+    def on_book(self, t, inst, b):
+        if inst in self.todo or inst in self.exit_at:
+            self._act(t, inst)
+
+    def on_timer(self, t):
+        for inst in list(self.todo) + list(self.exit_at):
+            self._act(t, inst)
+
+
+class FundingReceiver(Strategy):
+    """Take the side that RECEIVES funding lead_s before a settlement with |rate| >= min_abs, collect it, and close
+    exit_s after the settlement. Why: the history shows the price drifting toward the receiving side in the minutes
+    before (payers leaving) and funding of 0.1-1% per settlement on these coins; the risk is the drop right after.
+    """
+
+    def __init__(self, name, insts, meta: Meta, min_abs=0.001, lead_s=300.0, exit_s=0.5, cap_bp=30.0, notional=10.0):
+        super().__init__(insts)
+        self.name, self.meta, self.min_abs = name, meta, min_abs
+        self.lead, self.exit, self.cap, self.notional = int(lead_s * S), int(exit_s * S), cap_bp / 1e4, notional
+        self.next: dict[str, tuple[float, int]] = {}        # inst -> (rate, settlement ns)
+        self.done: dict[str, int] = {}                       # inst -> settlement ns already entered for
+        self.exit_at: dict[str, int] = {}
+
+    def _size(self, inst, px):
+        raw = self.notional / (px * self.meta.ct[inst])
+        return round(max(self.meta.minsz[inst], fl(raw, self.meta.lot[inst])), 10)
+
+    def on_funding(self, t, inst, rate, t_settle_ms, t_next_ms):
+        self.next[inst] = (rate, t_settle_ms * 1_000_000)
+
+    def on_settled(self, t, inst, rate, t_settle_ms):
+        if abs(self.sx.p(inst).qty) > 1e-12:
+            self.exit_at[inst] = t_settle_ms * 1_000_000 + self.exit
+
+    def on_timer(self, t):
+        for inst, (rate, ts) in self.next.items():
+            if (abs(rate) >= self.min_abs and ts - self.lead <= t < ts - self.lead + 30 * S
+                    and self.done.get(inst) != ts and abs(self.sx.p(inst).qty) < 1e-12):
+                b = self.lab.books.get(inst)
+                if b is None or math.isnan(b.bid):
+                    continue
+                side = -1 if rate > 0 else 1                 # rate > 0: longs pay, shorts receive
+                px = b.ask * (1 + self.cap) if side > 0 else b.bid * (1 - self.cap)
+                self.sx.place(t, inst, side, self._size(inst, b.mid), px, "ioc", "fr_in")
+                self.done[inst] = ts
+        for inst, ex in list(self.exit_at.items()):
+            if t >= ex:
+                qty = self.sx.p(inst).qty
+                if abs(qty) > 1e-12:
+                    self.sx.place(t, inst, -1 if qty > 0 else 1, abs(qty), None, "ioc", "fr_out")
+                    self.exit_at[inst] = t + S              # re-check in a second (partial fills)
+                else:
+                    del self.exit_at[inst]
+
+
 def batch1(meta: Meta, alts: list[str], controls: list[str]) -> list[Strategy]:
     allx = controls + alts
     return [
@@ -532,4 +636,25 @@ def explore_dq(meta: Meta, alts: list[str], controls: list[str]) -> list[Strateg
     return out
 
 
-BATCHES = {"batch1": batch1, "explore_dq": explore_dq}
+def batch2(meta: Meta, alts: list[str], controls: list[str]) -> list[Strategy]:
+    """Registered 2026-12-18 before the 20:00 UTC settlements (research/2026-12-19_毫秒实验室_第二批登记.md)."""
+    allx = controls + alts
+    keep = [s for s in batch1(meta, alts, controls) if not s.name.startswith(("mm_", "mmx_"))]
+    return keep + [
+        FundingPayer("fp_030_d0.2_h60", allx, meta, min_abs=0.003, delay_s=0.2, hold_s=60),
+        FundingPayer("fp_010_d0.2_h60", allx, meta, min_abs=0.001, delay_s=0.2, hold_s=60),
+        FundingPayer("fp_010_d0.2_h180", allx, meta, min_abs=0.001, delay_s=0.2, hold_s=180),
+        FundingPayer("fp_010_d2_h60", allx, meta, min_abs=0.001, delay_s=2.0, hold_s=60),
+        FundingReceiver("fr_030_l300", allx, meta, min_abs=0.003, lead_s=300),
+        FundingReceiver("fr_010_l300", allx, meta, min_abs=0.001, lead_s=300),
+        FundingReceiver("fr_010_l60", allx, meta, min_abs=0.001, lead_s=60),
+        # added after the 1-second study (most of the first-minute move happens in the first second): be early
+        FundingPayer("fp_030_d0.05_h60", allx, meta, min_abs=0.003, delay_s=0.05, hold_s=60),
+        FundingPayer("fp_010_d0.05_h60", allx, meta, min_abs=0.001, delay_s=0.05, hold_s=60),
+        FundingPayer("fp_030_d0.05_h300", allx, meta, min_abs=0.003, delay_s=0.05, hold_s=300),
+        FundingReceiver("fr_030_l300_x0.05", allx, meta, min_abs=0.003, lead_s=300, exit_s=0.05),
+        FundingReceiver("fr_010_l300_x0.05", allx, meta, min_abs=0.001, lead_s=300, exit_s=0.05),
+    ]
+
+
+BATCHES = {"batch1": batch1, "batch2": batch2, "explore_dq": explore_dq}

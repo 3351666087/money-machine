@@ -203,3 +203,56 @@ def test_tick_rounding_is_float_safe():
     assert fl(100.01, 0.01) == 100.01 and ce(100.01, 0.01) == 100.01
     assert fl(0.30000000000000004, 0.1) == 0.3 and ce(0.29999999999999993, 0.1) == 0.3
     assert fl(99.80998, 0.01) == 99.80 and ce(99.80002, 0.01) == 99.81
+
+
+def _funding_lab(strats):
+    ct, tick = {"X": 1.0}, {"X": 0.01}
+    return Lab(ct, tick, {"X": 1.0}, strats)
+
+
+def test_settlement_charges_open_positions_only():
+    st = Echo()
+    lab = _funding_lab([st])
+    lab.feed((0, "B", "X", 100.0, 10.0, 100.1, 10.0, 0))     # Echo posts a probe bid at 100.05
+    lab.feed((40 * MS, "T", "X", 100.05, 1.0, -1, 0.0, 0))    # filled: long 1
+    lab.feed((50 * MS, "F", "X", -0.004, 1000.0, 5000.0, 0.0, 0))   # rate -0.4% for the settlement at t = 1 s
+    lab.feed((999 * MS, "B", "X", 100.0, 10.0, 100.1, 10.0, 0))
+    assert st.sx.p("X").funding == 0
+    lab.feed((1001 * MS, "B", "X", 100.0, 10.0, 100.1, 10.0, 0))
+    assert st.sx.p("X").funding == pytest.approx(1.0 * 100.05 * 0.004)     # longs receive when the rate is negative
+    lab.feed((1002 * MS, "F", "X", -0.003, 5000.0, 9000.0, 0.0, 0))  # next period's push: no second charge
+    lab.feed((1003 * MS, "B", "X", 100.0, 10.0, 100.1, 10.0, 0))
+    assert st.sx.p("X").funding == pytest.approx(1.0 * 100.05 * 0.004)
+
+
+def test_funding_payer_enters_after_settlement_and_pays_nothing():
+    from moneymachine.mslab import strategies as S
+    meta = S.Meta({"X": 1.0}, {"X": 0.01}, {"X": 1.0}, {"X": 1.0})
+    fp = S.FundingPayer("fp", ["X"], meta, min_abs=0.003, delay_s=0.2, hold_s=60, notional=100.0)
+    lab = _funding_lab([fp])
+    lab.feed((0, "F", "X", -0.005, 1000.0, 5000.0, 0.0, 0))
+    for k in range(1, 40):                                     # quiet book through the settlement at 1 s
+        lab.feed((k * 50 * MS, "B", "X", 100.0, 10.0, 100.02, 10.0, 0))
+    assert fp.sx.p("X").qty == pytest.approx(-1.0)             # rate < 0: shorts paid, so the payer side is short
+    assert fp.sx.p("X").funding == 0
+    f = [x for x in fp.sx.fills if x[6] == "fp_in"][0]
+    assert f[0] >= 1_200 * MS and f[3] == 100.0                 # after T + 0.2 s, sold at the bid
+    for k in range(40, 1400):
+        lab.feed((k * 50 * MS, "B", "X", 99.5, 10.0, 99.52, 10.0, 0))
+    assert fp.sx.p("X").qty == pytest.approx(0.0)
+    assert fp.sx.equity(lab.books)["X"] == pytest.approx((100.0 - 99.52) - (100.0 + 99.52) * TAKER)
+
+
+def test_funding_receiver_collects_and_leaves_after_settlement():
+    from moneymachine.mslab import strategies as S
+    meta = S.Meta({"X": 1.0}, {"X": 0.01}, {"X": 1.0}, {"X": 1.0})
+    fr = S.FundingReceiver("fr", ["X"], meta, min_abs=0.003, lead_s=2.0, exit_s=0.5, notional=100.0)
+    lab = _funding_lab([fr])
+    lab.feed((0, "F", "X", -0.005, 3000.0, 7000.0, 0.0, 0))   # settlement at 3 s
+    for k in range(1, 100):
+        lab.feed((k * 50 * MS, "B", "X", 100.0, 10.0, 100.02, 10.0, 0))
+    assert fr.sx.p("X").qty == pytest.approx(0.0)
+    assert fr.sx.p("X").funding == pytest.approx(1.0 * 100.01 * 0.005)
+    ins = [x for x in fr.sx.fills if x[6] == "fr_in"]
+    outs = [x for x in fr.sx.fills if x[6] == "fr_out"]
+    assert ins[0][2] == 1 and ins[0][0] < 3000 * MS <= outs[0][0]

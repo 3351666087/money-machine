@@ -5,6 +5,10 @@ Events (tuples, local receive time first):
     (t_ns, "T", inst, px, sz, side, 0.0, exch_ms)     OKX trade, side +1 taker buy / -1 taker sell
     (t_ns, "X", inst, bid, bsz, ask, asz, exch_ms)    Binance USDT-M best bid/ask of the same coin
     (t_ns, "L", inst, px, sz, side, 0.0, exch_ms)     OKX liquidation order, side +1 buy / -1 sell
+    (t_ns, "F", inst, rate, fundingTime_ms, nextFundingTime_ms, 0.0, exch_ms)   OKX funding rate for the next settlement
+
+Funding: when local time passes fundingTime, every position open in that instrument pays (long, rate > 0) or receives
+qty x ctVal x mid x rate, using the last rate pushed before the settlement.
 
 Execution model (conservative where the data cannot tell):
 - What we see is the exchange LAT_IN late; what we send arrives LAT_OUT later. An action sent at local t takes
@@ -78,6 +82,7 @@ class Pos:
     qty: float = 0.0          # contracts, signed
     cash: float = 0.0         # USDT from trading, fees included
     fees: float = 0.0
+    funding: float = 0.0      # USDT received (+) or paid (-) at settlements
     volume: float = 0.0       # USDT notional traded
     maker_fills: int = 0
     taker_fills: int = 0
@@ -236,6 +241,14 @@ class SimExchange:
             if (o.side > 0 and _ge(o.px, b.ask)) or (o.side < 0 and _ge(b.bid, o.px)):
                 self._fill(t, o, o.px, o.sz, True)
 
+    def settle_funding(self, inst: str, rate: float, mark: float) -> None:
+        p = self.pos.get(inst)
+        if p is None or abs(p.qty) < 1e-12:
+            return
+        amt = -p.qty * self.ct[inst] * mark * rate
+        p.cash += amt
+        p.funding += amt
+
     def equity(self, books: dict[str, Book]) -> dict[str, float]:
         out = {}
         for inst, p in self.pos.items():
@@ -262,6 +275,8 @@ class Strategy:
     def on_reject(self, t: int, o: Order) -> None: ...
     def on_cancel(self, t: int, o: Order) -> None: ...
     def on_timer(self, t: int) -> None: ...
+    def on_funding(self, t: int, inst: str, rate: float, t_settle_ms: int, t_next_ms: int) -> None: ...
+    def on_settled(self, t: int, inst: str, rate: float, t_settle_ms: int) -> None: ...
 
 
 class Lab:
@@ -285,6 +300,8 @@ class Lab:
         self.next_timer = 0
         self.dead: dict[str, str] = {}
         self.live = list(strategies)
+        self.funding: dict[str, tuple[float, int]] = {}       # inst -> (rate, settlement time ns)
+        self.settled: dict[str, int] = {}
         self.t = 0
         self.events = 0
 
@@ -301,6 +318,9 @@ class Lab:
         t, kind, inst = ev[0], ev[1], ev[2]
         self.t = t
         self.events += 1
+        fs = self.funding.get(inst)                          # settle first: positions as they were at the settlement
+        if fs is not None and t >= fs[1] and self.settled.get(inst) != fs[1]:
+            self._settle(t, inst, fs[0], fs[1])
         if kind == "B":
             b = self.books.get(inst)
             if b is None:
@@ -311,6 +331,10 @@ class Lab:
             if b is None:
                 b = self.xbooks[inst] = Book()
             b.bid, b.bsz, b.ask, b.asz, b.t = ev[3], ev[4], ev[5], ev[6], t
+        elif kind == "F":
+            ts_ns = int(ev[4]) * 1_000_000
+            if self.settled.get(inst) != ts_ns:
+                self.funding[inst] = (ev[3], ts_ns)
         for s in tuple(self.by_inst.get(inst, ())):
             try:
                 sx = s.sx
@@ -328,9 +352,14 @@ class Lab:
                     s.on_xbook(t, inst, b)
                 elif kind == "L":
                     s.on_liq(t, inst, ev[3], ev[4], int(ev[5]))
+                elif kind == "F":
+                    s.on_funding(t, inst, ev[3], int(ev[4]), int(ev[5]))
             except Exception:       # noqa: BLE001 - one bad strategy must not stop the others or the recorder
                 self._kill(s)
         if t >= self.next_timer:
+            for i, (rate, ts_ns) in list(self.funding.items()):
+                if t >= ts_ns and self.settled.get(i) != ts_ns:
+                    self._settle(t, i, rate, ts_ns)
             self.next_timer = t + self.timer_ns
             for s in tuple(self.live):
                 try:
@@ -339,16 +368,30 @@ class Lab:
                 except Exception:   # noqa: BLE001
                     self._kill(s)
 
+    def _settle(self, t: int, inst: str, rate: float, ts_ns: int) -> None:
+        self.settled[inst] = ts_ns
+        b = self.books.get(inst)
+        if b is None or math.isnan(b.bid):
+            return
+        for s in tuple(self.by_inst.get(inst, ())):
+            try:
+                s.sx.advance(ts_ns, self.books, inst)        # orders that reached the exchange before the settlement
+                s.sx.settle_funding(inst, rate, b.mid)
+                s.on_settled(t, inst, rate, ts_ns // 1_000_000)
+            except Exception:       # noqa: BLE001
+                self._kill(s)
+
     def summary(self) -> dict:
         out = {}
         for s in self.strategies:
             eq = s.sx.equity(self.books)
             per = {}
             for inst, p in s.sx.pos.items():
-                per[inst] = {"pnl": eq[inst], "qty": p.qty, "fees": p.fees, "volume": p.volume,
+                per[inst] = {"pnl": eq[inst], "qty": p.qty, "fees": p.fees, "funding": p.funding, "volume": p.volume,
                              "maker_fills": p.maker_fills, "taker_fills": p.taker_fills, "rejects": p.rejects,
                              "rate_limited": p.rate_limited}
             out[s.name] = {"pnl": sum(eq.values()), "fees": sum(p.fees for p in s.sx.pos.values()),
+                           "funding": sum(p.funding for p in s.sx.pos.values()),
                            "volume": sum(p.volume for p in s.sx.pos.values()),
                            "fills": sum(p.maker_fills + p.taker_fills for p in s.sx.pos.values()), "per_inst": per}
         return out

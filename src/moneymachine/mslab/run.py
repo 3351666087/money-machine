@@ -103,7 +103,8 @@ class Reporter:
                     if b is not None:
                         inv += abs(p["qty"]) * self.lab.ct[inst] * b.mid
                 f.write(json.dumps({"run_id": self.run_id, "batch": self.batch, "t": t, "strategy": name,
-                                    "pnl": round(v["pnl"], 6), "fees": round(v["fees"], 6), "volume": round(v["volume"], 2),
+                                    "pnl": round(v["pnl"], 6), "fees": round(v["fees"], 6),
+                                    "funding": round(v.get("funding", 0.0), 6), "volume": round(v["volume"], 2),
                                     "fills": v["fills"], "inv_usd": round(inv, 2),
                                     "dead": name in self.lab.dead}) + "\n")
         for s in self.lab.strategies:

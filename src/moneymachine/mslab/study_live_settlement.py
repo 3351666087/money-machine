@@ -122,7 +122,7 @@ def main() -> None:
     fp = os.path.join(a.out, "sim", "fills.csv")
     if os.path.exists(fp):
         f = pd.read_csv(fp)
-        f = f[f.tag.astype(str).str.startswith(("fp_", "fr_")) & (f.t_ns >= T - 400e9) & (f.t_ns <= T + 400e9)].copy()
+        f = f[f.tag.astype(str).str.startswith(("fp_", "fr_", "fw_")) & (f.t_ns >= T - 400e9) & (f.t_ns <= T + 400e9)].copy()
         if len(f):
             f["inst"] = f.inst.str.split("-").str[0]
             f["ms_vs_T"] = ((f.t_ns - T) / 1e6).round(1)
@@ -140,15 +140,16 @@ def main() -> None:
                 gross = side * (pout / pin - 1) * 1e4
                 fees = float((g.px * g.sz * np.where(g.maker == 1, 2.0, 5.0)).sum() / (ins.px * ins.sz).sum())
                 rabs = abs(rate_by.get(inst, 0.0)) * 1e4
-                fund = rabs if st.startswith("fr") else 0.0
+                fund = rabs if st.startswith("fr") else 0.0          # fr_ and frs_ hold through the settlement
                 net = gross - fees + fund
                 # if OKX snapshots positions when it processes the contract (not at T), a payer entering before that
                 # pays the funding and a receiver leaving before that forfeits it. Worst case: processing at T+2 s;
                 # onset case: processing when the receivers' exit flow starts (exchange time, ~+22 ms to local)
                 act = (ins.t_ns.iloc[0] if st.startswith("fp") else outs.t_ns.iloc[0]) - T
                 o_ms = onset.get(next((k for k in sel if k.startswith(inst + "-")), ""), None)
-                early_w = act < 2_000_000_000
-                early_o = o_ms is not None and act < (o_ms + 22) * 1_000_000
+                flow_lab = st.startswith(("fs_", "fs2_", "frs_", "fw_"))       # batch 3 already charges at the burst
+                early_w = act < 2_000_000_000 and not flow_lab
+                early_o = o_ms is not None and act < (o_ms + 22) * 1_000_000 and not flow_lab
                 ev.append({"strategy": st, "inst": inst, "side": side, "act_ms": round(act / 1e6), "gross_bp": round(gross, 1),
                            "fees_bp": round(fees, 1), "funding_bp": round(fund, 1), "net_bp_T": round(net, 1),
                            "net_bp_onset": round(net - rabs * early_o, 1), "net_bp_worst": round(net - rabs * early_w, 1)})

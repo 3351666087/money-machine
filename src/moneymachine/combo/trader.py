@@ -131,6 +131,9 @@ class ComboLedger(Ledger):
 
 
 class ComboTrader(Trader):
+    DD_STOP = R.DD_STOP                     # §6; the perp trend account (perp/trader.py) has none
+    MAX_ORDER_FRAC = R.MAX_ORDER_FRAC
+
     def __init__(self, cfg: ComboConfig, exch, market, *, now=lambda: int(time.time() * 1000), sleep=time.sleep,
                  ledger: ComboLedger | None = None):
         self.cfg, self.x, self.market, self.now, self.sleep = cfg, exch, market, now, sleep
@@ -186,7 +189,7 @@ class ComboTrader(Trader):
             self.L.event("crit", "margin_stop", f"account margin ratio {mr:.0%} is below {R.MARGIN_STOP:.0%}: "
                          "closing every position and halting")
             out, snap = self._halt_and_flatten()
-        elif 1 - self.nav / self.peak >= R.DD_STOP:
+        elif self.DD_STOP is not None and 1 - self.nav / self.peak >= self.DD_STOP:
             self.L.event("crit", "drawdown_stop", f"NAV {self.nav:.4f} is {1 - self.nav / self.peak:.1%} below its peak "
                          f"{self.peak:.4f}: closing every position and halting")
             out, snap = self._halt_and_flatten()
@@ -440,7 +443,7 @@ class ComboTrader(Trader):
     def _pieces(self, inst: str, qty: Decimal, price: Decimal, ct: Decimal, equity: float) -> list[Decimal]:
         """Split a trade so that every single order is at most 25% of equity (2% headroom for the price moving)."""
         sp = self.spec(inst)
-        cap = R.MAX_ORDER_FRAC * equity * 0.98
+        cap = self.MAX_ORDER_FRAC * equity * 0.98
         n = max(1, math.ceil(float(qty * ct * price) / cap)) if cap > 0 else 1
         per = floor_to(qty / n, sp["lot"])
         return [per] * (n - 1) + [qty - per * (n - 1)]

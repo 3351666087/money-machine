@@ -1,0 +1,22 @@
+# Perp trend account on the user's OKX main account (real money): P3's long/short trend at 2x on BTC / ETH perps.
+# Rules (fixed, not in this file): research/2026-12-18_三倍永续多空趋势登记.md and its result (2x chosen over 3x),
+# coded in src/moneymachine/perp/trader.py. Account: single-currency margin (合约模式), net position mode,
+# cross leverage 5x on both perps (set once by 'setup --yes').
+# No secrets here. Keys: MM_PERP_API_KEY, MM_PERP_SECRET_KEY, MM_PERP_PASSPHRASE in the server's .env (read + trade,
+# bound to the server's IP, no withdraw: the program refuses anything else).
+
+name = "P2X"            # client order id prefix
+root = "runs/real/perp2x"
+lev = 2.0               # per-coin target up to lev / 2 = 100% of equity, both coins together up to 200%
+
+maker_hold_h = 4        # every leg rests post-only at the touch up to 4 h (not repriced), then capped IOC
+maker_wait_s = 240      # only when a decision starts too late to rest (after about 05:20 UTC)
+reprice_s = 60
+taker_cap_bp = 20       # IOC limit orders at most 20 bp through the quote
+taker_tries = 3
+max_delay_h = 6         # a decision later than 06:00 UTC is recorded as missed, positions unchanged
+dust_usdt = 1.0         # position differences smaller than this are not traded (the account is small)
+max_order_frac = 1.0    # a single order at most 100% of equity (a larger leg goes out in pieces)
+max_day_frac = 6.0      # sanity cap: a full flip of both coins is about 4.7 × equity
+flow_usdt = 3.0         # equity changes not explained by prices, fills and fees above max(3, 0.5% of E) = a transfer
+shadow_wait_h = 30      # wait up to 30 h after a day ends for its funding data

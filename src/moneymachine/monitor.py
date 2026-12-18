@@ -18,6 +18,7 @@ Checks (each yields an alert key, so the same problem is not re-sent every run):
   - the trend account on OKX spot (demo or real money), when installed: problems its own ledger recorded,
     runs that stopped coming, a halt. Its lines and a funding-rate watch line go into the daily report
   - the combination trial on the demo account (combo), the same way, when installed
+  - the perp trend account on the OKX main account (perp, real money), the same way, when installed
 
 Channels (set in the server's .env; none set → journal only):
   MM_ALERT_FEISHU_WEBHOOK   Feishu custom bot webhook URL
@@ -52,6 +53,8 @@ REAL_ROOT = Path("runs/real/t1c")            # the trend account's own folder (r
 REAL_TIMER = "money-machine-real.timer"
 COMBO_ROOT = Path("runs/real/combo")         # the combination trial on the demo account (combo), relative to the app
 COMBO_TIMER = "money-machine-combo.timer"
+PERP_ROOT = Path("runs/real/perp2x")         # the perp trend account on the OKX main account (real money)
+PERP_TIMER = "money-machine-perp.timer"
 NAMES = {"ML_v2": "机器学习策略", "S0_hold_btc": "买入持有BTC", "P0_placebo": "随机对照组",
          "A1a_smoothed": "探索组·信号平滑", "P2_placebo_smoothed": "随机对照·平滑",
          "B1b_concentrated": "探索组·小资金集中", "P1_placebo_concentrated": "随机对照·小资金集中",
@@ -218,7 +221,8 @@ def funding_line(now_ms: int, fetch=None, *, level: float = 0.10, need_days: int
         return f"资金费观察：查询失败 — {type(e).__name__}: {str(e)[:120]}"
 
 
-def daily_summary(db_path: Path, *, real_root: Path | None = None, funding=None, combo_root: Path | None = None) -> str:
+def daily_summary(db_path: Path, *, real_root: Path | None = None, funding=None, combo_root: Path | None = None,
+                  perp_root: Path | None = None) -> str:
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     run_id, created = db.execute(
         "SELECT run_id, created_at FROM runs WHERE mode='paper' ORDER BY created_at DESC LIMIT 1").fetchone()
@@ -257,6 +261,13 @@ def daily_summary(db_path: Path, *, real_root: Path | None = None, funding=None,
             lines += combo_watch.summary(combo_root, now=time.time())
         except Exception as e:  # noqa: BLE001 — the rest of the report still goes out
             lines.append(f"组合模拟账户：读取账本失败 — {type(e).__name__}: {str(e)[:120]}")
+    if perp_root is not None:
+        try:
+            from moneymachine.perp import watch as perp_watch
+
+            lines += perp_watch.summary(perp_root, now=time.time())
+        except Exception as e:  # noqa: BLE001 — the rest of the report still goes out
+            lines.append(f"永续趋势真钱账户：读取账本失败 — {type(e).__name__}: {str(e)[:120]}")
     if funding is not None:
         lines.append(funding(int(time.time() * 1000)))
     return "\n".join(lines)
@@ -334,7 +345,7 @@ def send(title: str, text: str) -> list[str] | None:
 
 def run_once(db_path: Path, state_path: Path, *, collect_dir: Path | None = None, summary_after_min: int = 40,
              now_ms: int | None = None, probe=None, sender=send, real_root: Path | None = None, funding=None,
-             combo_root: Path | None = None) -> dict:
+             combo_root: Path | None = None, perp_root: Path | None = None) -> dict:
     now_ms = now_ms or int(time.time() * 1000)
     state = _load_state(state_path, now_ms)
     # look back: event rows carry their own ts but become visible only when the ledger commits, up to
@@ -357,6 +368,15 @@ def run_once(db_path: Path, state_path: Path, *, collect_dir: Path | None = None
                 enabled=(probe or {}).get("timer_enabled", timer_enabled)(COMBO_TIMER))]
         except Exception as e:  # noqa: BLE001 — being unable to read it is itself the alert
             alerts.append(Alert("combo:watch", "crit", f"组合模拟账户的账本读不出来：{type(e).__name__}: {str(e)[:120]}"))
+    if perp_root is not None:
+        try:
+            from moneymachine.perp import watch as perp_watch
+
+            alerts += [Alert(*p) for p in perp_watch.problems(
+                perp_root, now=now_ms / 1000, since=since_ms / 1000,
+                enabled=(probe or {}).get("timer_enabled", timer_enabled)(PERP_TIMER))]
+        except Exception as e:  # noqa: BLE001 — being unable to read it is itself the alert
+            alerts.append(Alert("perp:watch", "crit", f"永续趋势真钱账户的账本读不出来：{type(e).__name__}: {str(e)[:120]}"))
     if probe is None and now_ms - state.get("okx_checked", 0) > 3_600_000:   # real account: hourly, read-only
         state["okx_checked"] = now_ms
         line = okx_line()
@@ -400,7 +420,8 @@ def run_once(db_path: Path, state_path: Path, *, collect_dir: Path | None = None
     msgs = {k: v for k, v in msgs.items() if k in open_}
     if now_ms % DAY > summary_after_min * 60_000 and state.get("summary_day") != day:
         try:
-            text = daily_summary(db_path, real_root=real_root, funding=funding, combo_root=combo_root)
+            text = daily_summary(db_path, real_root=real_root, funding=funding, combo_root=combo_root,
+                                 perp_root=perp_root)
             if sender("【刷钱机日报】", text + _report_tail(digest, open_, msgs)) != []:
                 state["summary_day"] = day
                 digest = []

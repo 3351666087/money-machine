@@ -1,0 +1,174 @@
+import pytest
+
+from moneymachine.mslab.core import Book, Lab, SimExchange, Strategy, MAKER, TAKER
+
+MS = 1_000_000
+CT = {"X": 1.0}
+
+
+def book(bid=100.0, bsz=10.0, ask=100.1, asz=10.0):
+    return {"X": Book(bid, bsz, ask, asz)}
+
+
+def sx():
+    return SimExchange(CT, lat_out_ms=20, lat_in_ms=15)
+
+
+def test_join_waits_for_the_queue_ahead():
+    s, b = sx(), book()
+    oid = s.place(0, "X", +1, 2.0, 100.0, "post")
+    s.advance(35 * MS, b)
+    o = s.book["X"][oid]
+    assert o.state == "live" and o.queue == 10.0
+    s.on_trade(40 * MS, "X", 100.0, 9.0, -1)
+    assert s.p("X").qty == 0
+    s.on_trade(41 * MS, "X", 100.0, 2.0, -1)          # 1 left in the queue, then 1 for us
+    assert s.p("X").qty == pytest.approx(1.0)
+    s.on_trade(42 * MS, "X", 100.0, 5.0, -1)
+    assert s.p("X").qty == pytest.approx(2.0) and oid not in s.book["X"]
+
+
+def test_improving_the_price_puts_nobody_ahead():
+    s, b = sx(), book()
+    s.place(0, "X", -1, 1.0, 100.05, "post")
+    s.advance(35 * MS, b)
+    s.on_trade(36 * MS, "X", 100.05, 0.5, +1)
+    assert s.p("X").qty == pytest.approx(-0.5)
+
+
+def test_nothing_happens_before_the_order_arrives():
+    s, b = sx(), book()
+    s.place(0, "X", -1, 1.0, 100.05, "post")
+    s.advance(30 * MS, b)
+    s.on_trade(31 * MS, "X", 100.2, 5.0, +1)          # would be a trade through, but we are not there yet
+    assert s.p("X").qty == 0
+
+
+def test_post_only_that_would_cross_is_rejected_at_arrival():
+    s = sx()
+    s.place(0, "X", +1, 1.0, 100.0, "post")
+    s.advance(35 * MS, book(bid=99.9, ask=100.0))     # the ask moved down to our price while we were in flight
+    assert s.p("X").rejects == 1 and not s.book["X"]
+
+
+def test_trade_through_fills_everything_at_our_price():
+    s, b = sx(), book()
+    s.place(0, "X", +1, 3.0, 100.0, "post")
+    s.advance(35 * MS, b)
+    s.on_trade(36 * MS, "X", 99.9, 0.1, -1)
+    assert s.p("X").qty == pytest.approx(3.0)
+    assert s.fills[-1][3] == 100.0 and s.fills[-1][5] is True
+
+
+def test_deep_order_fills_only_on_a_trade_through():
+    s, b = sx(), book()
+    s.place(0, "X", +1, 1.0, 99.0, "post")
+    s.advance(35 * MS, b)
+    assert s.book["X"][1].queue is None
+    s.on_trade(36 * MS, "X", 99.0, 50.0, -1)
+    assert s.p("X").qty == 0
+    s.on_trade(37 * MS, "X", 98.9, 0.1, -1)
+    assert s.p("X").qty == 1.0
+
+
+def test_cancel_takes_effect_on_arrival_and_earlier_fills_count():
+    s, b = sx(), book()
+    oid = s.place(0, "X", +1, 2.0, 100.05, "post")
+    s.advance(35 * MS, b)
+    s.cancel(40 * MS, oid)                            # arrives at 75 ms
+    s.on_trade(50 * MS, "X", 100.05, 1.0, -1)
+    s.advance(75 * MS, b)
+    s.on_trade(80 * MS, "X", 100.05, 1.0, -1)
+    assert s.p("X").qty == pytest.approx(1.0) and oid not in s.book["X"]
+
+
+def test_ioc_fills_against_the_book_at_arrival():
+    s = sx()
+    s.place(0, "X", +1, 1.0, None, "ioc")
+    s.advance(35 * MS, book(ask=101.0))
+    assert s.fills[-1][3] == 101.0 and s.fills[-1][5] is False
+    assert s.p("X").cash == pytest.approx(-101.0 * (1 + TAKER))
+
+
+def test_ioc_with_limit_does_not_chase():
+    s = sx()
+    s.place(0, "X", +1, 1.0, 100.1, "ioc")
+    s.advance(35 * MS, book(ask=100.3))
+    assert s.p("X").qty == 0 and not s.book["X"]
+
+
+def test_round_trip_pnl_and_fees():
+    s, b = sx(), book()
+    s.place(0, "X", +1, 1.0, 100.05, "post")
+    s.advance(35 * MS, b)
+    s.on_trade(36 * MS, "X", 100.05, 1.0, -1)
+    s.place(40 * MS, "X", -1, 1.0, 100.08, "post")
+    s.advance(75 * MS, b)
+    s.on_trade(76 * MS, "X", 100.08, 1.0, +1)
+    assert s.p("X").qty == pytest.approx(0.0)
+    assert s.equity(b)["X"] == pytest.approx(0.03 - (100.05 + 100.08) * MAKER)
+
+
+def test_opposite_best_reaching_our_price_fills():
+    s, b = sx(), book()
+    s.place(0, "X", +1, 1.0, 100.0, "post")
+    s.advance(35 * MS, b)
+    nb = Book(99.9, 5.0, 100.0, 5.0)
+    s.on_book(40 * MS, "X", nb)
+    assert s.p("X").qty == 1.0
+
+
+def test_rate_limit():
+    s = sx()
+    ids = [s.place(i * MS, "X", +1, 1.0, 90.0, "post") for i in range(25)]
+    assert sum(i is not None for i in ids) == 20 and s.p("X").rate_limited == 5
+
+
+class Echo(Strategy):
+    name = "echo"
+
+    def __init__(self):
+        super().__init__(["X"])
+        self.seen = []
+
+    def on_book(self, t, inst, b):
+        self.seen.append(("B", t))
+        if len(self.seen) == 1:
+            self.sx.place(t, inst, +1, 1.0, b.bid + 0.05, "post", "probe")
+
+    def on_fill(self, t, o, px, sz, maker):
+        self.seen.append(("F", t, px))
+
+
+def test_lab_routes_events_and_applies_latency():
+    st = Echo()
+    lab = Lab(CT, {"X": 0.01}, {"X": 1.0}, [st])
+    lab.feed((0, "B", "X", 100.0, 10.0, 100.1, 10.0, 0))
+    lab.feed((10 * MS, "T", "X", 100.05, 1.0, -1, 0.0, 0))      # before arrival: no fill
+    lab.feed((40 * MS, "T", "X", 100.05, 1.0, -1, 0.0, 0))      # after arrival at 35 ms: fill
+    assert [x[0] for x in st.seen] == ["B", "F"] and st.seen[1][1] == 40 * MS
+    assert lab.summary()["echo"]["fills"] == 1
+
+
+def test_wicknet_buys_the_wick_and_takes_profit_on_the_rebound():
+    from moneymachine.mslab import strategies as S
+    ct, tick = {"X": 1.0}, {"X": 0.01}
+    meta = S.Meta(ct, tick, {"X": 1.0}, {"X": 1.0})
+    wn = S.WickNet("wn", ["X"], meta, level=0.03, tp_frac=0.5, notional=100.0)
+    lab = Lab(ct, tick, {"X": 1.0}, [wn])
+    t = 0
+    for k in range(700):                                   # 70 s of a quiet 100.00 / 100.02 book
+        t = k * 100 * MS
+        lab.feed((t, "B", "X", 100.0, 5.0, 100.02, 5.0, 0))
+    bids = [o for o in wn.sx.open_orders("X") if o.side > 0]
+    assert len(bids) == 1 and bids[0].px == pytest.approx(97.0)
+    t += 50 * MS
+    lab.feed((t, "T", "X", 96.5, 3.0, -1, 0.0, 0))         # wick trades through 97
+    assert wn.sx.p("X").qty == pytest.approx(1.0)
+    t += 50 * MS
+    lab.feed((t, "B", "X", 96.5, 5.0, 96.6, 5.0, 0))       # TP (98.51) reaches the exchange as a deep resting sell
+    t += 50 * MS
+    lab.feed((t, "T", "X", 98.6, 1.0, 1, 0.0, 0))          # rebound trades through 98.51
+    assert wn.sx.p("X").qty == pytest.approx(0.0)
+    pnl = wn.sx.equity(lab.books)["X"]
+    assert pnl == pytest.approx(98.51 - 97.0 - (97.0 + 98.51) * MAKER)     # TP = 97 + 0.5 x (100.01 - 97), rounded up

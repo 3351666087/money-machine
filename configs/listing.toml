@@ -25,3 +25,14 @@ balance_max_age_s = 60
 paper_equity = 47.83    # dry run only: the account's equity on 2026-12-19
 taker_fee = 0.0005      # dry run only: OKX VIP0 taker
 notify = true           # live / demo: push entries, exits and failures through the monitor's channels
+
+# Sources (research/2026-12-19_其他交易所上币跟随_登记.md). One follower trades them all on the one account, so there is one
+# position book: a coin held is not entered again, the 24 h re-entry block counts within one exchange, a coin Upbit
+# has listed is not traded on another exchange's notice, and margin, the 6-a-day cap and the daily stop are shared.
+entry_kinds = ["up_list_krw", "up_list_tg", "bt_list_tg", "bn_list_spot_tg", "bn_list_perp_tg"]
+
+[relay_delays]          # seen − the channel's detection, per source (replaces max_relay_delay_s for these kinds)
+bt_list_tg = 0.6        # Bithumb KRW: E[log] x100 at 3x 12.6 at 0.5 s, 3.6 at 1 s, negative from 1.5 s
+bn_list_spot_tg = 0.8   # Binance "Will List": 9.5 at 0.5 s after the channel (2024-26)
+bn_list_perp_tg = 0.8   # Binance Futures USDT perp launch: 15.6 at 0.5 s (2024-26)
+

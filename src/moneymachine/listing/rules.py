@@ -15,6 +15,18 @@ PROTECTED_INSTS = frozenset({"BTC-USDT-SWAP", "ETH-USDT-SWAP"})
 STABLE = frozenset({"USDT", "USDC", "FDUSD", "PYUSD", "OUSD", "JPYC", "DAI", "USDE", "USD1", "RLUSD", "USDS", "TUSD",
                     "RWUSD"})
 ENTRY_KINDS = ("up_list_krw", "up_list_tg")           # tg = CryptoListing's channel: the market is not known yet
+# Other exchanges' listings through the same channel (research/2026-12-19_其他交易所上币跟随_探索.md): Bithumb KRW,
+# Binance spot "Will List", Binance Futures "Will Launch ... USDT Perpetual". Entries only when a config names them.
+OTHER_KINDS = ("bt_list_tg", "bn_list_spot_tg", "bn_list_perp_tg")
+# The exchange a record kind belongs to. The 24 h re-entry block counts within one exchange only: Upbit listing a coin
+# hours after Bithumb did still moved it (2026: BSB +9.5 % 16 min after, DOS +5.0 % 1.2 h after, RE +13.4 % 6 h after).
+FAMILY = {"up_list_krw": "upbit", "up_list_other": "upbit", "up_list_tg": "upbit", "bt_list_tg": "bithumb",
+          "bn_list_spot_tg": "binance_spot", "bn_list_perp_tg": "binance_perp"}
+UPBIT_MEMORY_S = 7 * 86_400     # an Upbit listing notice keeps its coins off the other exchanges' entries this long
+
+
+def family(kind: str | None) -> str:
+    return FAMILY.get(kind or "", "upbit")
 LISTING_KINDS = ("up_list_krw", "up_list_other", "up_list_tg")
 PAREN = re.compile(r"\(([A-Z0-9]{2,15})\)")
 DAY_MS = 86_400_000

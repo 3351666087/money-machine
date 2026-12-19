@@ -41,7 +41,7 @@ from moneymachine.listing import config as C
 from moneymachine.listing.config import ListingConfig
 from moneymachine.listing.exchange import Fill
 from moneymachine.listing.ledger import Ledger, View
-from moneymachine.listing.rules import (ENTRY_KINDS, LISTING_KINDS, PROTECTED, PROTECTED_INSTS, Record, Spec, Trail,
+from moneymachine.listing.rules import (LISTING_KINDS, OTHER_KINDS, PROTECTED, UPBIT_MEMORY_S, family, PROTECTED_INSTS, Record, Spec, Trail,
                                         backstop_ratio, build_universe, cl_id, day_of, daily_stopped, lever_for,
                                         parse_seen, size_event)
 from moneymachine.realtrade.exchange import TradeError
@@ -105,6 +105,7 @@ class Follower:
         self.blocked: set[str] = set()
         self.lever_ok: dict[str, int] = {}
         self.events: list[dict] = []
+        self.upbit_listed: dict[str, float] = {}       # coin -> last Upbit listing record (s): not traded on others' notices
         self.bal: dict | None = None
         self.fills_after_bal: list[tuple[float, float]] = []
         self.halted: str | None = None
@@ -175,6 +176,9 @@ class Follower:
     async def start(self) -> None:
         await self.refresh_universe(initial=True)
         self.view = View.of(self.L)
+        self._scan_upbit_listed()
+        self.L.event("sources", entry_kinds=list(self.cfg.entry_kinds), relay_delays=dict(self.cfg.relay_delays),
+                     max_relay_delay_s=self.cfg.max_relay_delay_s, max_stated_delay_s=self.cfg.max_stated_delay_s)
         now = self.clock()
         for e in self.L.rows("events.jsonl"):         # entries of the last 30 min, for later confirmations
             if e.get("kind") == "enter" and now - float(e["ts"]) < 1800:
@@ -340,7 +344,10 @@ class Follower:
         if k in self._seen_keys:
             return
         self._seen_keys.add(k)
-        if r.kind in ENTRY_KINDS and r.first:
+        if r.kind in LISTING_KINDS:
+            for c in r.coins:
+                self.upbit_listed[c] = max(self.upbit_listed.get(c, 0.0), r.seen_ms / 1000)
+        if r.kind in self.cfg.entry_kinds and r.first:
             self.spawn(self.enter(r), f"enter {'+'.join(r.coinset)}")
         elif r.kind in LISTING_KINDS:
             self.confirm(r)
@@ -365,6 +372,8 @@ class Follower:
     def confirm(self, r: Record) -> None:
         """A later record about coins we entered on: the polling record brings the market kind."""
         for ev in self.events:
+            if ev.get("kind") in OTHER_KINDS:           # Upbit's market says nothing about another exchange's listing
+                continue
             if not (0 <= r.seen_ms - float(ev["seen_ms"]) <= CONFIRM_WINDOW_MS) or not (ev["coins"] & set(r.coins)):
                 continue
             if r.kind in ("up_list_krw", "up_list_other") and ev["confirmed"] is None:
@@ -389,12 +398,13 @@ class Follower:
         dd = r.detect_delay_s
         if dd is not None:
             relay = r.stated_ms is None
-            lim = self.cfg.max_relay_delay_s if relay else self.cfg.max_stated_delay_s
+            lim = (self.cfg.relay_delays.get(r.kind, self.cfg.max_relay_delay_s) if relay
+                   else self.cfg.max_stated_delay_s)
             if dd > lim:
                 ref = "the relay detected it" if relay else "Upbit's stated time"
                 return f"seen {dd:.2f} s after {ref} (limit {lim:g} s: later entries lost money in the history)"
-        if self.view.recent_coinset(r.coinset, now):
-            return "this coin set was entered in the last 24 h"
+        if self.view.recent_coinset(r.coinset, now, fam=family(r.kind)):
+            return f"this coin set was entered in the last 24 h ({family(r.kind)} notice)"
         day = day_of(now * 1000)
         cap = min(self.cfg.max_events_day, C.MAX_EVENTS_DAY)
         if self.view.events_by_day.get(day, 0) >= cap:
@@ -405,8 +415,30 @@ class Follower:
             return f"daily stop: realised {realized:+.2f} USDT today ≤ −{min(self.cfg.daily_stop, C.MAX_DAILY_STOP):.0%} of {start:.2f}"
         return None
 
-    def _specs(self, coins, now: float) -> tuple[list[Spec], list[str]]:
+    def _scan_upbit_listed(self) -> None:
+        """Coins of the Upbit listing records of the last 7 days (seen.jsonl's last 4 MB), so a restart keeps them off
+        the other exchanges' entries until the hourly universe refresh sees their Upbit KRW market."""
+        p = self.cfg.ann / "seen.jsonl"
+        try:
+            size = p.stat().st_size
+        except FileNotFoundError:
+            return
+        with open(p, "rb") as f:
+            f.seek(max(0, size - 4_000_000))
+            chunk = f.read()
+        cutoff = self.now_ms() - UPBIT_MEMORY_S * 1000
+        for line in chunk.decode("utf-8", "replace").splitlines():
+            try:
+                r = parse_seen(json.loads(line))
+            except (ValueError, AttributeError, TypeError):
+                continue
+            if r is not None and r.kind in LISTING_KINDS and r.seen_ms >= cutoff:
+                for c in r.coins:
+                    self.upbit_listed[c] = max(self.upbit_listed.get(c, 0.0), r.seen_ms / 1000)
+
+    def _specs(self, coins, now: float, kind: str | None = None) -> tuple[list[Spec], list[str]]:
         out, why = [], []
+        fam = family(kind)
         for c in dict.fromkeys(coins):
             s = self.universe.get(c)
             if c in PROTECTED:
@@ -417,8 +449,11 @@ class Follower:
                 why.append(f"{s.inst}: holds a position this program did not open")
             elif s.inst in self.pos:
                 why.append(f"{s.inst}: already held")
-            elif self.view.recent_inst(s.inst, now):
-                why.append(f"{s.inst}: traded in the last 24 h")
+            elif kind in OTHER_KINDS and now - self.upbit_listed.get(c, -1e18) < UPBIT_MEMORY_S:
+                why.append(f"{c}: Upbit listed it {(now - self.upbit_listed[c]) / 3600:.1f} h ago (no edge on another "
+                           f"exchange's notice then)")
+            elif self.view.recent_inst(s.inst, now, fam=fam):
+                why.append(f"{s.inst}: traded in the last 24 h ({fam} notice)")
             else:
                 out.append(s)
         return out, why
@@ -443,7 +478,7 @@ class Follower:
             self.L.event("signal", rid=r.rid, key=r.key, rec_kind=r.kind, coins=list(r.coins), seen_ms=r.seen_ms,
                          read_lag_ms=read_lag, detect_delay_s=r.detect_delay_s, title=r.title[:160])
             why = self._gate(r, now)
-            specs, dropped = self._specs(r.coins, now)
+            specs, dropped = self._specs(r.coins, now, r.kind)
             if why is None and not specs:
                 why = "no tradable perp"
             if why:
@@ -465,7 +500,7 @@ class Follower:
             evid = f"{int(r.seen_ms)}"
             ev = {"id": evid, "coins": set(r.coins), "seen_ms": r.seen_ms, "kind": r.kind, "confirmed": None}
             self.events = [e for e in self.events if now * 1000 - float(e["seen_ms"]) < 2 * CONFIRM_WINDOW_MS] + [ev]
-            self.view.coinsets[r.coinset] = now
+            self.view.coinsets[(family(r.kind), r.coinset)] = now
             day = day_of(now * 1000)
             self.view.events_by_day[day] = self.view.events_by_day.get(day, 0) + 1
             self.L.event("enter", event=evid, rid=r.rid, key=r.key, rec_kind=r.kind, coinset=list(r.coinset),
@@ -550,9 +585,11 @@ class Follower:
         inst = spec.inst
         cl = self._cl("E")
         sent = self.clock()
+        fam = family(r.kind)
         row = self.L.order("entry_sent", cl=cl, inst=inst, sz=str(sz), event=evid, attempt=attempt, seen_ms=r.seen_ms,
-                           sent_ms=round(sent * 1000, 1), mode=self.mode)
+                           sent_ms=round(sent * 1000, 1), mode=self.mode, fam=fam)
         self.view.traded[inst], self.view.pending[inst] = sent, row
+        self.view.traded_fam[(inst, fam)] = sent
         ack = None
         if not self.trading:
             px, ts = await self._paper_fill(inst, "buy", sent * 1000)

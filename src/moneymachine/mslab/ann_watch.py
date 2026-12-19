@@ -66,7 +66,11 @@ LIST2 = "https://api-manager.upbit.com/api/v1/announcements"
 FEEDS_ENV = "/opt/money-machine/mslab/feeds.env"
 CLW_WS = "wss://jp.cryptolisting.ws"
 PK_WS = "wss://tokyo.pkcryptolisting.com"
-LISTING = ("up_list_krw", "up_list_other", "up_list_tg")
+# listing kinds -> the exchange family whose notices count as one event (first_coinset): a Bithumb or Binance notice
+# about a coin never makes an Upbit listing of the same coin "not first" (the live follower enters only on first)
+FAMILY = {"up_list_krw": "upbit", "up_list_other": "upbit", "up_list_tg": "upbit", "bt_list_tg": "bithumb",
+          "bn_list_spot_tg": "binance_spot", "bn_list_perp_tg": "binance_perp"}
+LISTING = tuple(FAMILY)
 TG_URL = "https://t.me/s/{}"
 TG_POST = re.compile(r'data-post="[^"/]+/(\d+)"(.*?)(?=data-post="|\Z)', re.S)
 TG_TEXT = re.compile(r'<div class="tgme_widget_message_text[^>]*>(.*?)</div>', re.S)
@@ -75,6 +79,37 @@ TG_KIND = {"listing notice": "up_list_tg", "delisting notice": "up_delist", "cau
 MARKETS = "https://api.upbit.com/v1/market/all"
 OKX = "https://www.okx.com"
 log = logging.getLogger("ann_watch")
+
+
+def unit_strip(c: str) -> str:
+    """Binance's multiplier contracts (1000CATUSDT, 1MBABYDOGEUSDT) -> the coin (CAT, BABYDOGE), as OKX names it."""
+    for pre in ("1000000", "1000", "1M"):
+        if c.startswith(pre) and len(c) > len(pre) + 1:
+            return c[len(pre):]
+    return c
+
+
+def other_listing(ex: str, typ: str, rest: str, text: str, coins: list[str]) -> tuple[str | None, list[str]]:
+    """A Bithumb or Binance post of the channel -> (kind, coins) when it is a listing the follower can test
+    (research/2026-12-19_其他交易所上币跟随_探索.md), else (None, []).
+      BITHUMB Listing Notice – $X[, $Y]                        -> bt_list_tg (KRW; a stated non-KRW market: skipped)
+      BINANCE Listing Announcement – $X + "Binance Will List …" -> bn_list_spot_tg
+      … + "Binance Futures Will Launch USDⓈ-Margined XUSDT Perpetual …" -> bn_list_perp_tg, the coins with a USDT
+        contract only (USDC-only launches of existing coins and TradFi contracts are not listings)"""
+    if ex == "BITHUMB" and typ == "listing notice":
+        mk = re.search(r"\(([A-Z, ]+)\)\s*$", rest)
+        if mk and "KRW" not in mk.group(1):
+            return None, []
+        return ("bt_list_tg", coins) if coins else (None, [])
+    if ex == "BINANCE" and typ == "listing announcement":
+        lines = [x.strip() for x in text.strip().split("\n")[1:] if x.strip() and not x.startswith("Detected")]
+        title = lines[0] if lines else ""
+        if re.match(r"Binance Will List\b", title):
+            return ("bn_list_spot_tg", coins) if coins else (None, [])
+        if title.startswith("Binance Futures Will Launch") and "TradFi" not in title:
+            usdt = [unit_strip(c) for c in coins if f"{c}USDT" in title]
+            return ("bn_list_perp_tg", usdt) if usdt else (None, [])
+    return None, []
 
 
 def new_stats() -> dict:
@@ -143,7 +178,7 @@ class Watch:
         """True if no source has reported this coin set as a listing (any listing kind) in the last 10 minutes."""
         if kind not in LISTING or not coins:
             return True
-        k = ("listing", tuple(sorted(set(coins))))
+        k = (FAMILY.get(kind, "listing"), tuple(sorted(set(coins))))
         t = self.coinsets.get(k)
         if t is not None and seen - t < 600:
             return False
@@ -176,7 +211,8 @@ class Watch:
 
     async def on_feed(self, key: str, title: str, tickers: list[str], seen: float, extra: dict) -> None:
         """A relay's Upbit message. kind from the title if readable, else from the relay's own fields."""
-        k = classify("upbit", title) if title and "*" not in title else None
+        other = str(extra.get("kind_hint") or "").startswith(("bt_", "bn_"))     # Bithumb / Binance via the channel
+        k = classify("upbit", title) if title and "*" not in title and not other else None
         coins = [c.strip() for c in tickers if c and c.strip() and "*" not in c] or (k[2] if k else [])
         kind = k[0] if k else extra.get("kind_hint")
         m = re.search(r"[?&]id=(\d+)", extra.get("url") or "")
@@ -324,12 +360,17 @@ class Watch:
                                    "detected_ms": det_ms, "raw": text[:2000]})
         head = text.strip().split("\n", 1)[0]
         h = re.match(r"(\w+)\s+(.+?)\s+[\u2013\-]\s+(.*)", head)
-        if not h or h.group(1).upper() != "UPBIT":
+        if not h:
             return
-        typ = h.group(2).strip().lower()
+        ex, typ = h.group(1).upper(), h.group(2).strip().lower()
         coins = re.findall(r"\$([A-Z0-9]+)", h.group(3))
-        await self.on_feed(key, head, coins, seen,
-                           {"kind_hint": TG_KIND.get(typ, typ.replace(" ", "_")), "post": pid, "detected_ms": det_ms, **more})
+        if ex == "UPBIT":
+            hint = TG_KIND.get(typ, typ.replace(" ", "_"))
+        else:
+            hint, coins = other_listing(ex, typ, h.group(3), text, coins)
+            if hint is None:
+                return                                  # delistings, tags, Will Add, Alpha, TradFi: feeds.jsonl only
+        await self.on_feed(key, head, coins, seen, {"kind_hint": hint, "post": pid, "detected_ms": det_ms, **more})
 
     async def tail_tgweb(self, key: str, channel: str, path: str) -> None:
         """Posts pushed to the official Telegram web client (tg_web.py run) -> the same handling as the t.me preview.

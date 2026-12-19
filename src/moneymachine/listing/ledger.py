@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from moneymachine.listing.rules import DAY_MS, day_of
+from moneymachine.listing.rules import DAY_MS, day_of, family
 
 
 class Ledger:
@@ -63,8 +63,9 @@ class View:
     """What the ledger says now."""
     open: dict[str, dict] = field(default_factory=dict)          # inst -> the "open" row (+ "algo_ids", "high")
     closed: list[dict] = field(default_factory=list)              # "close" rows
-    coinsets: dict[tuple, float] = field(default_factory=dict)    # coin set -> last enter time (s)
+    coinsets: dict[tuple, float] = field(default_factory=dict)    # (exchange family, coin set) -> last enter time (s)
     traded: dict[str, float] = field(default_factory=dict)        # inst -> last entry order time (s)
+    traded_fam: dict[tuple, float] = field(default_factory=dict)  # (inst, exchange family) -> last entry order time
     pending: dict[str, dict] = field(default_factory=dict)        # inst -> entry_sent row with no open/close after it
     events_by_day: dict[int, int] = field(default_factory=dict)   # UTC day -> events entered
     realized_by_day: dict[int, float] = field(default_factory=dict)
@@ -75,7 +76,7 @@ class View:
         v = cls()
         for e in L.rows("events.jsonl"):
             if e.get("kind") == "enter":
-                v.coinsets[tuple(e.get("coinset") or ())] = float(e["ts"])
+                v.coinsets[(family(e.get("rec_kind")), tuple(e.get("coinset") or ()))] = float(e["ts"])
                 d = day_of(float(e["ts"]) * 1000)
                 v.events_by_day[d] = v.events_by_day.get(d, 0) + 1
             elif e.get("kind") == "day_start" and e.get("day") is not None:
@@ -83,6 +84,7 @@ class View:
         for o in L.rows("orders.jsonl"):
             if o.get("kind") == "entry_sent":
                 v.traded[o["inst"]] = float(o["ts"])
+                v.traded_fam[(o["inst"], o.get("fam") or "upbit")] = float(o["ts"])     # rows before 12-19: Upbit
                 v.pending[o["inst"]] = o
             elif o.get("kind") == "entry_fill" and float(o.get("fill_sz") or 0) == 0 \
                     and v.pending.get(o.get("inst"), {}).get("cl") == o.get("cl"):
@@ -111,10 +113,11 @@ class View:
     def realized_total(self) -> float:
         return sum(self.realized_by_day.values())
 
-    def recent_coinset(self, coinset: tuple, now_s: float, within_s: float = DAY_MS / 1000) -> bool:
-        t = self.coinsets.get(tuple(coinset))
+    def recent_coinset(self, coinset: tuple, now_s: float, within_s: float = DAY_MS / 1000, fam: str = "upbit") -> bool:
+        t = self.coinsets.get((fam, tuple(coinset)))
         return t is not None and now_s - t < within_s
 
-    def recent_inst(self, inst: str, now_s: float, within_s: float = DAY_MS / 1000) -> bool:
-        t = self.traded.get(inst)
+    def recent_inst(self, inst: str, now_s: float, within_s: float = DAY_MS / 1000, fam: str | None = None) -> bool:
+        """Entered in the last 24 h (on a notice of exchange family `fam`; None = any)."""
+        t = self.traded.get(inst) if fam is None else self.traded_fam.get((inst, fam))
         return t is not None and now_s - t < within_s

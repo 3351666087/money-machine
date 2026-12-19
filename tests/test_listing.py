@@ -781,6 +781,120 @@ def test_gate_refuses_late_signals_by_source(tmp_path):
     assert gate(None, None) is None                                    # no timestamp: only the age gate applies
 
 
+def test_other_exchange_kinds_enter_only_when_a_config_names_them(tmp_path):
+    """The live config (Upbit kinds) ignores Bithumb / Binance records; a config with rules.OTHER_KINDS enters on them,
+    with each kind's own relay lateness limit, and ignores the Upbit kinds."""
+    from moneymachine.listing.rules import OTHER_KINDS
+
+    def line(coins, rid, kind, delay_s):
+        return json.dumps({"key": "clwweb", "id": rid, "title": "x", "seen_ms": T0 * 1000, "first_of_keys": True,
+                           "kind": kind, "coins": list(coins), "feed_detected_ms": T0 * 1000 - delay_s * 1000})
+
+    async def run(cfg, lines):
+        f = Follower(cfg, mode="paper", public=FakePublic(), clock=Clock(), sleep=nosleep)
+        await f.start()
+        for c in ("AAA", "BBB", "CCC", "DDD"):
+            quote(f, f"{c}-USDT-SWAP", 1.0)
+            trade(f, f"{c}-USDT-SWAP", 1.0, T0 + 0.5, "buy")
+        for x in lines:
+            f.on_seen_line(x)
+        await f.drain()
+        return f, [e["reason"] for e in f.L.rows("events.jsonl") if e["kind"] == "skip"]
+
+    async def go():
+        f, skips = await run(make_cfg(tmp_path / "live"), [line(["AAA"], "r1", "bt_list_tg", 0.3)])
+        assert f.pos == {} and skips == []                                   # not an entry kind there: ignored
+        cfg = make_cfg(tmp_path / "other", entry_kinds=OTHER_KINDS,
+                       relay_delays={"bt_list_tg": 0.6, "bn_list_spot_tg": 0.8, "bn_list_perp_tg": 0.8})
+        f, skips = await run(cfg, [line(["AAA"], "r1", "bt_list_tg", 0.9), line(["BBB"], "r2", "bn_list_perp_tg", 0.5),
+                                   line(["CCC"], "r3", "up_list_tg", 0.3), line(["DDD"], "r4", "bn_list_spot_tg", 0.7)])
+        assert sorted(f.pos) == ["BBB-USDT-SWAP", "DDD-USDT-SWAP"]
+        f.on_seen_line(line(["BBB"], "r5", "up_list_other", 0.3))     # Upbit lists BBB on BTC: not this event's market
+        await f.drain()
+        assert sorted(f.pos) == ["BBB-USDT-SWAP", "DDD-USDT-SWAP"] and not any(p.exiting for p in f.pos.values())
+        assert len(skips) == 1 and "0.90 s after the relay detected it (limit 0.6 s" in skips[0]
+    asyncio.run(go())
+
+
+def test_one_follower_on_all_sources_blocks_re_entry_per_exchange_and_skips_coins_upbit_listed(tmp_path):
+    """All kinds in one follower (one position book on one account). A Bithumb trade on AAA does not block Upbit's
+    later notice of AAA (2026: Upbit after Bithumb still moved BSB / DOS / RE), but blocks a second Bithumb notice of
+    AAA for 24 h. Once Upbit lists BBB, another exchange's notice of BBB is not traded, also after a restart."""
+    from moneymachine.listing.rules import ENTRY_KINDS, OTHER_KINDS
+
+    def line(coins, rid, kind, at_s, delay_s=0.3):
+        return json.dumps({"key": "clwweb", "id": rid, "title": "x", "seen_ms": at_s * 1000, "first_of_keys": True,
+                           "kind": kind, "coins": list(coins), "feed_detected_ms": at_s * 1000 - delay_s * 1000})
+
+    clock = Clock()
+    cfg = make_cfg(tmp_path, entry_kinds=ENTRY_KINDS + OTHER_KINDS,
+                   relay_delays={"bt_list_tg": 0.6, "bn_list_spot_tg": 0.8, "bn_list_perp_tg": 0.8})
+
+    async def follower():
+        f = Follower(cfg, mode="paper", public=FakePublic(), clock=clock, sleep=nosleep)
+        await f.start()
+        for c in ("AAA", "BBB"):
+            quote(f, f"{c}-USDT-SWAP", 1.0)
+            trade(f, f"{c}-USDT-SWAP", 1.0, clock() + 0.5, "buy")
+        return f
+
+    def skips(f):
+        return [e["reason"] for e in f.L.rows("events.jsonl") if e["kind"] == "skip"]
+
+    def feed(f, coin, rid, kind):
+        x = line([coin], rid, kind, clock())
+        with open(tmp_path / "ann" / "seen.jsonl", "a") as fh:
+            fh.write(x + "\n")
+        trade(f, f"{coin}-USDT-SWAP", 1.0, clock() + 0.1, "buy")
+        f.on_seen_line(x)
+
+    async def close(f, coin):
+        trade(f, f"{coin}-USDT-SWAP", 1.0, clock() + 0.1, "sell")
+        await f.exit(f.pos[f"{coin}-USDT-SWAP"], "test")
+        await f.drain()
+
+    async def go():
+        f = await follower()
+        feed(f, "AAA", "b1", "bt_list_tg")
+        await f.drain()
+        assert "AAA-USDT-SWAP" in f.pos
+        await close(f, "AAA")
+        assert "AAA-USDT-SWAP" not in f.pos
+        clock.t += 3600                                          # Upbit lists AAA an hour later: entered
+        feed(f, "AAA", "u1", "up_list_tg")
+        await f.drain()
+        assert "AAA-USDT-SWAP" in f.pos, skips(f)
+        await close(f, "AAA")
+        clock.t += 3600                                          # Bithumb again within 24 h of its own trade: not
+        feed(f, "AAA", "b2", "bt_list_tg")
+        await f.drain()
+        assert "AAA-USDT-SWAP" not in f.pos and "entered in the last 24 h (bithumb notice)" in skips(f)[-1]
+        feed(f, "BBB", "u2", "up_list_other")                  # Upbit lists BBB (BTC market; not an entry kind)
+        clock.t += 600
+        feed(f, "BBB", "n1", "bn_list_perp_tg")
+        await f.drain()
+        last = [e for e in f.L.rows("events.jsonl") if e["kind"] == "skip"][-1]
+        assert "BBB-USDT-SWAP" not in f.pos and any("BBB: Upbit listed it 0.2 h ago" in d for d in last["dropped"])
+        g = await follower()                                     # restart: the memory comes back from seen.jsonl
+        assert "BBB" in g.upbit_listed and "AAA" in g.upbit_listed
+        rows = [json.loads(x) for x in (cfg.root / "paper" / "orders.jsonl").read_text().splitlines()]
+        assert [r["fam"] for r in rows if r["kind"] == "entry_sent"] == ["bithumb", "upbit"]
+    (tmp_path / "ann").mkdir(exist_ok=True)
+    asyncio.run(go())
+
+
+def test_config_refuses_unknown_entry_kinds_and_loose_relay_limits(tmp_path):
+    import pytest
+    for kw in ({"entry_kinds": ("up_list_krw", "xx")}, {"entry_kinds": ()}, {"relay_delays": {"xx": 0.5}},
+               {"relay_delays": {"bt_list_tg": 2.0}}):
+        with pytest.raises(ValueError):
+            make_cfg(tmp_path, **kw).validate()
+    cfg = tmp_path / "o.toml"
+    cfg.write_text('entry_kinds = ["bt_list_tg"]\n[relay_delays]\nbt_list_tg = 0.6\n')
+    c = ListingConfig.load(cfg)
+    assert c.entry_kinds == ("bt_list_tg",) and c.relay_delays == {"bt_list_tg": 0.6}
+
+
 def test_gate_refuses_a_signal_dated_in_the_future(tmp_path):
     """A mis-scaled seen_ms (ns instead of ms, found in the server's paper test) must not pass the age check."""
     from moneymachine.listing.engine import Follower

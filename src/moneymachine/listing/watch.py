@@ -12,7 +12,9 @@ import os
 from pathlib import Path
 
 DAY = 86_400
-LISTING_KINDS = ("up_list_krw", "up_list_other", "up_list_tg")
+LISTING_KINDS = ("up_list_krw", "up_list_other", "up_list_tg", "bt_list_tg", "bn_list_spot_tg", "bn_list_perp_tg")
+SOURCE = {"up_list_krw": "Upbit", "up_list_other": "Upbit", "up_list_tg": "Upbit", "bt_list_tg": "Bithumb",
+          "bn_list_spot_tg": "币安现货", "bn_list_perp_tg": "币安永续"}
 FEEDS = (("up_trade", "Upbit 公告轮询", 300, "crit"), ("clwtg", "频道每秒轮询", 300, "warn"))
 TGWEB_STALE_S = 180
 
@@ -57,7 +59,7 @@ def feeds(ann: Path, *, now: float) -> dict:
     if seen:
         s = seen[-1]
         out["last_listing"] = {"ts": float(s["seen_ms"]) / 1000, "coins": s.get("coins") or [], "kind": s.get("kind"),
-                               "key": s.get("key")}
+                               "key": s.get("key"), "source": SOURCE.get(s.get("kind"), "?")}
     return out
 
 
@@ -76,6 +78,9 @@ def snapshot(root: Path, ann: Path, *, now: float) -> dict:
     skips = [e for e in ev if e.get("kind") == "skip" and float(e.get("ts", 0)) >= now - 7 * DAY]
     day_starts = [e for e in ev if e.get("kind") == "day_start"]
     last = closes[-1] if closes else None
+    src = [e for e in ev if e.get("kind") == "sources"]
+    kinds = (src[-1].get("entry_kinds") or []) if src else ["up_list_krw", "up_list_tg"]
+    sources = list(dict.fromkeys(SOURCE.get(k, k) for k in kinds))
     return {
         "installed": root.exists(),
         "started": start_ts,
@@ -97,6 +102,7 @@ def snapshot(root: Path, ann: Path, *, now: float) -> dict:
             "ret_on_margin": last.get("ret_on_margin"), "held_s": last.get("held_s"), "ts": float(last.get("ts", 0))},
         "feeds": feeds(ann, now=now),
         "selftest": _selftest(root),
+        "sources": sources,
     }
 
 

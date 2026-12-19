@@ -6,7 +6,7 @@ again at the point of use, so a wrong file or a code path that skips ``load`` ca
 from __future__ import annotations
 
 import tomllib
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 # ── hard limits (the config can lower these, never raise them) ──────────────
@@ -39,6 +39,10 @@ class ListingConfig:
     # negative from 2 s. From Upbit's stated second it was 4.2 at 3 s and −1.4 at 5 s.
     max_relay_delay_s: float = 1.5          # seen − the relay's (channel's) detection time above this: not traded
     max_stated_delay_s: float = 3.0         # seen − Upbit's stated publication second above this: not traded
+    # Which record kinds open a position (rules.ENTRY_KINDS = Upbit; rules.OTHER_KINDS = other exchanges via the
+    # channel), and per-kind relay lateness limits that replace max_relay_delay_s for those kinds.
+    entry_kinds: tuple = ("up_list_krw", "up_list_tg")
+    relay_delays: dict = field(default_factory=dict)
     retry_window_s: float = 1.5             # an entry filled below half is topped up once if still within this of 'seen'
     balance_max_age_s: float = 60.0         # sizing reads the cached balance if it is at most this old, else reads it now
     paper_equity: float = 50.0              # dry run: starting equity (plus the paper ledger's realised PnL)
@@ -56,6 +60,8 @@ class ListingConfig:
         for k in ("root", "ann"):
             if k in kw:
                 kw[k] = Path(kw[k])
+        if "entry_kinds" in kw:
+            kw["entry_kinds"] = tuple(kw["entry_kinds"])
         cfg = cls(**kw)
         cfg.validate()
         return cfg
@@ -83,5 +89,13 @@ class ListingConfig:
                 raise ValueError(f"{k} must be > 0")
         if self.balance_max_age_s > 60:
             raise ValueError("balance_max_age_s must be ≤ 60")
+        from moneymachine.listing.rules import ENTRY_KINDS, OTHER_KINDS
+
+        known = set(ENTRY_KINDS) | set(OTHER_KINDS)
+        if not self.entry_kinds or not set(self.entry_kinds) <= known:
+            raise ValueError(f"entry_kinds must be a non-empty subset of {sorted(known)}")
+        for k, v in self.relay_delays.items():
+            if k not in known or not 0 < float(v) <= self.max_relay_delay_s:
+                raise ValueError(f"relay_delays[{k!r}] must be a known kind and in (0, max_relay_delay_s]")
         if not 0 <= self.taker_fee < 0.01:
             raise ValueError("taker_fee must be in [0, 0.01)")

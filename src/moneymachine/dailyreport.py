@@ -284,7 +284,9 @@ def _feed_marks(f: dict) -> list[tuple[str, str, bool]]:
 
 
 def _listing_card(s, now: float) -> dict:
-    card = {"title": "Upbit 上币跟随", "sub": "韩元区上币公告 → 秒级做多欧易永续",
+    srcs = (s.get("sources") if isinstance(s, dict) else None) or ["Upbit"]
+    card = {"title": "上币跟随" if len(srcs) > 1 else "Upbit 上币跟随",
+            "sub": (" · ".join(srcs) + " 上币公告 → 秒级做多欧易永续") if len(srcs) > 1 else "韩元区上币公告 → 秒级做多欧易永续",
             "status": "ok", "pill": "待命中", "metrics": [], "lines": [], "note": ""}
     if not _ok(s):
         return {**card, "status": "bad", "pill": "读取失败", "lines": [("原因", (s or {}).get("error", "?"))]}
@@ -319,7 +321,8 @@ def _listing_card(s, now: float) -> dict:
         card["lines"].append(("下单自检", " · ".join(bits)))
     ll = (s.get("feeds") or {}).get("last_listing")
     if ll:
-        card["lines"].append(("最近公告", f"{'、'.join(ll['coins'][:4]) or '?'}（{_when(ll['ts'], now)}）"))
+        card["lines"].append(("最近公告", f"{ll.get('source', 'Upbit')} {'、'.join(ll['coins'][:4]) or '?'}"
+                                          f"（{_when(ll['ts'], now)}）"))
     if s["skips_7d"]:
         card["lines"].append(("7 天没跟", f"{s['skips_7d']} 次 · {str(s['last_skip'])[:36]}"))
     card["feeds"] = _feed_marks(s.get("feeds") or {})

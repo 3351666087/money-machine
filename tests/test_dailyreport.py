@@ -191,3 +191,24 @@ def test_send_delivers_html_to_email_and_pushplus(monkeypatch):
     posts.clear()
     monitor.send("【刷钱机告警】", "- 出事了")                 # alerts get the same frame
     assert posts[0]["template"] == "html" and "#101014" in posts[0]["content"] and "出事了" in posts[0]["content"]
+
+
+def test_listing_card_names_the_sources_the_follower_runs_with(tmp_path):
+    """The follower logs its entry kinds at start ("sources"); the card shows them and the last notice's exchange."""
+    from moneymachine import dailyreport as R
+    now = T0 / 1000
+    feeds(tmp_path / "ann", now)
+    listing(tmp_path / "listing", now)
+    s = LW.snapshot(tmp_path / "listing", tmp_path / "ann", now=now)
+    assert s["sources"] == ["Upbit"] and R._listing_card(s, now)["title"] == "Upbit 上币跟随"
+    with open(tmp_path / "listing" / "events.jsonl", "a") as f:
+        f.write(json.dumps({"ts": now - 60, "kind": "sources", "entry_kinds": [
+            "up_list_krw", "up_list_tg", "bt_list_tg", "bn_list_spot_tg", "bn_list_perp_tg"]}) + "\n")
+    with open(tmp_path / "ann" / "seen.jsonl", "a") as f:
+        f.write(json.dumps({"key": "clwweb", "id": "clwweb-9", "kind": "bt_list_tg", "coins": ["GEN"],
+                            "seen_ms": (now - 120) * 1000, "first_of_keys": True}) + "\n")
+    s = LW.snapshot(tmp_path / "listing", tmp_path / "ann", now=now)
+    card = R._listing_card(s, now)
+    assert s["sources"] == ["Upbit", "Bithumb", "币安现货", "币安永续"]
+    assert card["title"] == "上币跟随" and card["sub"].startswith("Upbit · Bithumb · 币安现货 · 币安永续")
+    assert dict(card["lines"])["最近公告"].startswith("Bithumb GEN")

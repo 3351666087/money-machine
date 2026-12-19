@@ -436,3 +436,50 @@ def test_watcher_tails_telegram_web_posts_as_feed_clwweb(tmp_path):
 def test_web_k_message_id_maps_to_the_channel_post():
     from moneymachine.mslab.tg_web import channel_post
     assert channel_post("4294967528") == 232 and channel_post(233) == 233 and channel_post("x") is None
+
+
+def test_watcher_reads_bithumb_and_binance_listing_posts_as_their_own_events(tmp_path):
+    """Channel posts of other exchanges -> bt_list_tg / bn_list_spot_tg / bn_list_perp_tg records. 'first' is kept per
+    exchange: a Bithumb or Binance notice about a coin never makes an Upbit listing of that coin 'not first' (the live
+    follower enters only on first). Delistings, USDC-only perps and TradFi contracts give no record."""
+    import asyncio
+    import json
+    import time
+    from moneymachine.mslab.ann_watch import Watch, other_listing
+
+    det = "\n\nDetected (UTC): 2026-12-19T02:30:05.940503Z (µs precision)"
+    perp = "BINANCE Listing Announcement – $AAA\n\nBinance Futures Will Launch USDⓈ-Margined AAAUSDT Perpetual Contract"
+    assert other_listing("BITHUMB", "listing notice", "$AAA (BTC)", "", ["AAA"]) == (None, [])
+    assert other_listing("BINANCE", "listing announcement", "", perp + det, ["AAA"]) == ("bn_list_perp_tg", ["AAA"])
+    assert other_listing("BINANCE", "listing announcement", "", "BINANCE Listing Announcement – $1000CAT\n\nBinance "
+                         "Futures Will Launch USDⓈ-Margined 1000CATUSDT Perpetual Contract" + det,
+                         ["1000CAT"]) == ("bn_list_perp_tg", ["CAT"])
+    assert other_listing("BINANCE", "listing announcement", "",
+                         "BINANCE Listing Announcement – $AAA\n\nBinance Futures Will Launch USDBRLUSDT USDⓈ-Margined "
+                         "TradFi Perpetual Contract" + det, ["AAA"]) == (None, [])
+
+    async def fake_ticker(inst):
+        return {"inst": inst, "last": 1.0}
+
+    async def go():
+        w = Watch(str(tmp_path))
+        w.okx_perps = {"AAA-USDT-SWAP"}
+        w.ticker = fake_ticker
+        posts = ["BITHUMB Listing Notice – $AAA" + det,
+                 "BINANCE Listing Announcement – $AAA\n\nBinance Will List Aaa (AAA) with Seed Tag Applied" + det,
+                 perp + " (2026-12-19)" + det,
+                 "BINANCE Listing Announcement – $HYPE, $TRX\n\nBinance Futures Will Launch USDⓈ-Margined HYPEUSDC "
+                 "and TRXUSDC Perpetual Contracts (2026-11-11)" + det,
+                 "BINANCE Delisting Announcement – $ZZZ\n\nBinance Will Delist ZZZ on 2026-12-30" + det,
+                 "UPBIT Listing Notice – $AAA" + det,
+                 "BITHUMB Listing Notice – $AAA" + det]               # the same Bithumb event again: not first
+        for pid, text in enumerate(posts, 1):
+            await w.on_tg_text("clwtg", "CLWfeed", pid, text, None, time.time(), {})
+        await w.okx.aclose()
+        rows = [json.loads(x) for x in open(tmp_path / "seen.jsonl")]
+        got = [(r["id"], r["kind"], r["coins"], r["first_of_keys"]) for r in rows if "seen_ms" in r]
+        assert got == [("clwtg-1", "bt_list_tg", ["AAA"], True), ("clwtg-2", "bn_list_spot_tg", ["AAA"], True),
+                       ("clwtg-3", "bn_list_perp_tg", ["AAA"], True), ("clwtg-6", "up_list_tg", ["AAA"], True),
+                       ("clwtg-7", "bt_list_tg", ["AAA"], False)]
+        assert all(r["feed_detected_ms"] == 1797647405940.503 for r in rows if "seen_ms" in r)
+    asyncio.run(go())

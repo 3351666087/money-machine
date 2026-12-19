@@ -3,7 +3,8 @@
 Upbit's listing notices state each coin's trading start ("거래지원 개시 시점", possibly moved by later updates of the same
 notice) and, in recent notices, that buy orders are blocked for about 5 minutes after the start. This reads every
 listing notice body once, newest first (pub-info.upbit.com, one request per BODY_GAP_S: one IP gets about 10 requests a
-minute across Upbit's notice hosts, and the live watcher already uses 7.5 of them; on HTTP 429 it waits 15 minutes),
+minute across Upbit's notice hosts, and the live watcher already uses 7.5 of them: on 2026-12-19 one extra read per
+30 s pushed the watcher into a 429 after 3 minutes, so run this only with --max-fetch 0 or when the watcher is stopped),
 parses each coin's final S and markets (upbit_rec.open_times), joins the first traded minute T_o from
 study_upbit_open (DIR/upbit_open/opens.json) and prints T_o - S by year. Then the global price around S, as
 study_upbit_open measures around T_o (1 s closes: OKX perp, else Binance spot, from its cache or fetched).
@@ -36,6 +37,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--since", default="2022-01-01")
+    ap.add_argument("--max-fetch", type=int, default=10**6, help="read at most this many missing bodies (0: cached only)")
     a = ap.parse_args()
     cdir = os.path.join(a.out, "upbit_open")
     ns = json.load(open(os.path.join(a.out, "upbit_hist", "notices.json")))
@@ -49,8 +51,8 @@ def main() -> None:
         if k and k[0] == "up_list_krw" and n["t"] >= since:
             todo.append((n, [c for c in dict.fromkeys(k[2]) if c not in STABLE]))
     c = httpx.Client(timeout=30, headers={"Accept": "application/json"})
-    missing = sorted((n for n, _ in todo if str(n["id"]) not in bodies), key=lambda n: -n["t"])
-    print(f"{len(todo)} KRW listing notices, {len(missing)} bodies to read (~{len(missing) * BODY_GAP_S / 60:.0f} min)", flush=True)
+    missing = sorted((n for n, _ in todo if str(n["id"]) not in bodies), key=lambda n: -n["t"])[:a.max_fetch]
+    print(f"{len(todo)} KRW listing notices, {len(bodies)} bodies cached, {len(missing)} to read (~{len(missing) * BODY_GAP_S / 60:.0f} min)", flush=True)
     for n in missing:
         for k in range(5):
             r = c.get(BODY.format(n["id"]), params={"os": "web"})
@@ -67,6 +69,8 @@ def main() -> None:
               if x["instId"].endswith("-USDT-SWAP") and x.get("listTime")}
     rows = []
     for n, coins in todo:
+        if str(n["id"]) not in bodies:
+            continue
         ot = open_times(bodies.get(str(n["id"]), ""), coins, n["t"])
         for coin in coins:
             v = ot.get(coin, {})

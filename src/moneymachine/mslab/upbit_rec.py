@@ -7,8 +7,9 @@ Events, read from the watcher's files (ann_watch: OUT/seen.jsonl, OUT/markets.js
   notice   a listing notice (up_list_krw / up_list_other) naming candidate coins: the ring buffer is written out and
            trades + tickers + books5 are recorded until +NOTICE_S -> REC/n{id}_{inst}.tsv.gz
            The notice body (pub-info, one request) gives each coin's trading start time on Upbit; it is read again when
-           the watcher logs an update of the notice and 10 min before the start. Each start T_o is recorded from
-           T_o - 5 min to T_o + 65 min -> REC/o{id}_{coin}_{T_o}_{inst}.tsv.gz
+           the watcher logs an update of the notice and 10 min before the start. Each stated start S is recorded from
+           S - 5 min to S + 130 min -> REC/o{id}_{coin}_{S}_{inst}.tsv.gz (recent notices block Upbit buy orders for
+           ~5 min after S, so the first Upbit trade comes at S + 5 min: 9 of 9 KRW listings, 2026-10..12).
   market   a new KRW market for a candidate coin in the market list (before or after the notice?) -> REC/m{seen}_{inst}
 Rows (tab separated): t_ns (local receive), kind, inst, exch_ms, then
   T  px sz side(+1 buy / -1 sell)       K  last bid bid_sz ask ask_sz       D  5 x (bid px, sz), 5 x (ask px, sz)
@@ -35,7 +36,7 @@ from moneymachine.mslab.feed import OKX_WS
 from moneymachine.mslab.study_announce import STABLE
 
 log = logging.getLogger("mslab.upbit_rec")
-RING_S, NOTICE_S, PRE_OPEN_S, POST_OPEN_S, CHUNK = 180, 900, 300, 3900, 100
+RING_S, NOTICE_S, PRE_OPEN_S, POST_OPEN_S, CHUNK = 180, 900, 300, 7800, 100
 BODY = "https://pub-info.upbit.com/api/v1/announcements/{}"
 KST = dt.timezone(dt.timedelta(hours=9))
 
@@ -64,23 +65,29 @@ def open_times(body: str, coins: list[str], notice_ms: int) -> dict[str, dict]:
     for b in blocks[:-1] if len(blocks) > 1 else []:
         for sec in re.split(r"\n(?=##\s)", b):
             head = sec.split("\n", 1)[0]
-            m = re.search(r"변경\s*거래\s*지원\s*개시\s*시점\s*:?\s*([^\n]+)", sec)
+            m = re.search(r"변경(?:된)?\s*거래\s*지원\s*개시\s*시점\s*:?\s*([^\n]+)", sec)
             if not m:
                 continue
             for c in coins:
                 if c not in out and re.search(rf"(?<![A-Z0-9]){re.escape(c)}(?![A-Z0-9])", head):
                     out[c] = {"t_o": parse_when(m.group(1), notice_ms), "src": "update", "text": m.group(1).strip()[:40]}
-    for row in re.findall(r"<tr>(.*?)</tr>", body, re.S):
-        cells = [re.sub(r"<[^>]+>", "", x).strip() for x in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, re.S)]
-        if len(cells) < 5:
-            continue
-        m = re.search(r"\(([A-Z0-9]+)\)", cells[0])
-        if not m or m.group(1) not in coins:
-            continue
-        c = m.group(1)
-        rec = out.get(c) or {"t_o": parse_when(cells[4], notice_ms), "src": "table", "text": cells[4][:40]}
-        rec["markets"] = cells[1]
-        out[c] = rec
+    for table in re.findall(r"<table>(.*?)</table>", body, re.S):
+        heads = [re.sub(r"<[^>]+>", "", x).strip() for x in re.findall(r"<th[^>]*>(.*?)</th>", table.split("</thead>")[0], re.S)]
+        if not any("거래지원개시" in h.replace(" ", "") for h in heads):
+            continue                                # e.g. the price-limit table
+        i_open = next(i for i, h in enumerate(heads) if "거래지원개시" in h.replace(" ", ""))
+        i_mkt = next((i for i, h in enumerate(heads) if h.replace(" ", "") == "마켓"), 1)
+        for row in re.findall(r"<tr>(.*?)</tr>", table.split("</thead>")[-1], re.S):
+            cells = [re.sub(r"<[^>]+>", "", x).strip() for x in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, re.S)]
+            if len(cells) <= i_open:
+                continue
+            m = re.search(r"\(([A-Z0-9]+)\)", cells[0])
+            if not m or m.group(1) not in coins:
+                continue
+            c = m.group(1)
+            rec = out.get(c) or {"t_o": parse_when(cells[i_open], notice_ms), "src": "table", "text": cells[i_open][:40]}
+            rec["markets"] = cells[i_mkt] if len(cells) > i_mkt else None
+            out[c] = rec
     return out
 
 

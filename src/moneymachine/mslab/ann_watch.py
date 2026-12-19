@@ -1,0 +1,296 @@
+"""Live Upbit watcher (mslab, no orders): how soon after publication do we see a listing / delisting / caution, and
+what does OKX show at that moment?
+
+Two sources, each inside Upbit's own limits:
+  up_markets  the quotation API market list (api.upbit.com/v1/market/all?isDetails=true; documented limit 10/s and
+              600/min per IP, shown in the Remaining-Req header; not cached; ETag -> 304 with no body when unchanged),
+              every MARKETS_S. Logs new and removed markets and official warning changes at once (with OKX prices),
+              and KRW markets' automatic caution flags once two polls in a row agree (they flap between polls).
+              Open question it answers: does a new market appear here when the notice is published, or only when
+              trading opens?
+  up_trade    the notice list the Upbit web page uses (pub-info.upbit.com, category=trade, Cloudflare cache max-age 1 s),
+              every TRADE_S. Upbit allows one IP about 10-13 requests a minute on its notice hosts (measured
+              2026-12-19: 13/30 OK at one request per 2 s, 12/40 at 1.2 s, then HTTP 429), so the default is one per 8 s.
+  up_trade2   the same list from Upbit's other notice host (api-manager.upbit.com; measured 10/40 OK at 1.2 s), every
+              TRADE2_S, offset by half a period, off unless --trade2-s > 0. If the two hosts count requests separately,
+              the pair sees a notice twice as often; if they share one counter, the 429s show it and both slow down.
+              A notice whose listed_at changes (Upbit updates the same notice, e.g. a new trading start time) is
+              logged again with type "update".
+  (up_all     category=all, off unless --all-s > 0)
+Requests come from this one server; on HTTP 429 a source is polled 4x slower for 10 minutes.
+A notice / market change is 'seen' at the local receive time of the first response that shows it (what exists at
+start-up is known, not new). For one with an OKX USDT perp it immediately reads the OKX ticker (last, bid, ask): the
+prices a taker order sent at that moment would have met.
+
+Writes OUT/seen.jsonl (new notices), OUT/markets.jsonl (market list changes) and OUT/polls.jsonl (one line per source
+per minute: polls, 304s, errors, 429s, round trip p50/p90 ms, cache status, lowest Remaining-Req). Clock: chrony/NTP.
+  python -m moneymachine.mslab.ann_watch --out DIR [--markets-s 0.5] [--trade-s 8] [--trade2-s 0] [--all-s 0]
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import datetime as dt
+import json
+import logging
+import os
+import re
+import time
+
+import httpx
+
+from moneymachine.mslab.study_announce import STABLE, classify
+
+LIST = "https://pub-info.upbit.com/api/v1/announcements"
+LIST2 = "https://api-manager.upbit.com/api/v1/announcements"
+MARKETS = "https://api.upbit.com/v1/market/all"
+OKX = "https://www.okx.com"
+log = logging.getLogger("ann_watch")
+
+
+def new_stats() -> dict:
+    return {"polls": 0, "n304": 0, "err": 0, "r429": 0, "rtt": [], "cache": {}, "min_sec": None}
+
+
+class Watch:
+    def __init__(self, out: str):
+        self.out = out
+        os.makedirs(out, exist_ok=True)
+        self.known: dict[str, set[int]] = {}
+        self.first_seen: dict[int, float] = {}
+        self.listed_at: dict[int, str] = {}
+        self.okx_perps: set[str] = set()
+        self.okx_at = 0.0
+        self.caution_ok: dict[str, dict] = {}
+        self.caution_pending: dict[str, tuple] = {}
+        self.okx = httpx.AsyncClient(base_url=OKX, timeout=5)
+
+    def write(self, name: str, rec: dict) -> None:
+        with open(os.path.join(self.out, name), "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def flush_stats(self, key: str, minute: int, st: dict) -> None:
+        rt = sorted(st["rtt"])
+        self.write("polls.jsonl", {"key": key, "minute": minute * 60, "polls": st["polls"], "n304": st["n304"], "err": st["err"],
+                                   "r429": st["r429"], "rtt_p50": round(rt[len(rt) // 2], 1) if rt else None,
+                                   "rtt_p90": round(rt[int(len(rt) * 0.9)], 1) if rt else None, "cache": st["cache"],
+                                   "min_remaining_sec": st["min_sec"]})
+
+    async def refresh_okx(self) -> None:
+        if time.time() - self.okx_at < 3600:
+            return
+        try:
+            r = await self.okx.get("/api/v5/public/instruments", params={"instType": "SWAP"})
+            self.okx_perps = {x["instId"] for x in r.json()["data"] if x["instId"].endswith("-USDT-SWAP")}
+            self.okx_at = time.time()
+        except (httpx.HTTPError, ValueError, KeyError) as e:
+            log.warning("okx instruments: %s", e)
+
+    async def ticker(self, inst: str) -> dict:
+        t0 = time.time()
+        try:
+            d = (await self.okx.get("/api/v5/market/ticker", params={"instId": inst})).json()["data"][0]
+            return {"inst": inst, "sent_ms": round(t0 * 1000, 1), "recv_ms": round(time.time() * 1000, 1),
+                    "last": d["last"], "bid": d["bidPx"], "ask": d["askPx"], "okx_ts": int(d["ts"])}
+        except (httpx.HTTPError, ValueError, KeyError, IndexError) as e:
+            return {"inst": inst, "error": str(e)}
+
+    async def tickers_for(self, coins: list[str]) -> tuple[list[str], list[dict]]:
+        insts = [f"{s}-USDT-SWAP" for s in dict.fromkeys(coins) if s not in STABLE and f"{s}-USDT-SWAP" in self.okx_perps]
+        return insts, (list(await asyncio.gather(*(self.ticker(i) for i in insts))) if insts else [])
+
+    async def on_new(self, key: str, n: dict, seen: float, resp: httpx.Response, sent: float) -> None:
+        stated = int(dt.datetime.fromisoformat(n["first_listed_at"]).timestamp() * 1000)
+        first = n["id"] not in self.first_seen
+        if first:
+            self.first_seen[n["id"]] = seen
+        rec = {"key": key, "id": n["id"], "title": n["title"], "category": n.get("category"),
+               "stated_ms": stated, "listed_at": n.get("listed_at"), "seen_ms": round(seen * 1000, 1),
+               "seen_minus_stated_ms": round(seen * 1000 - stated), "first_of_keys": first,
+               "poll_sent_ms": round(sent * 1000, 1), "cf_cache": resp.headers.get("cf-cache-status"),
+               "age": resp.headers.get("age"), "cf_ray": resp.headers.get("cf-ray")}
+        k = classify("upbit", n["title"])
+        if k and first:
+            kind, side, syms = k
+            insts, tick = await self.tickers_for(syms)
+            rec.update(kind=kind, side=side, coins=syms, okx=insts)
+            if tick:
+                rec["tickers"] = tick
+        self.write("seen.jsonl", rec)
+        log.info("NEW %s %s +%d ms %s %s", key, n["id"], rec["seen_minus_stated_ms"], n["title"][:50], rec.get("okx", ""))
+
+    def on_update(self, key: str, n: dict, seen: float) -> None:
+        la = n.get("listed_at")
+        if la is None or self.listed_at.get(n["id"]) in (None, la):
+            self.listed_at.setdefault(n["id"], la)
+            return
+        self.listed_at[n["id"]] = la
+        k = classify("upbit", n["title"])
+        self.write("seen.jsonl", {"type": "update", "key": key, "id": n["id"], "title": n["title"], "listed_at": la,
+                                  "seen_ms": round(seen * 1000, 1), "kind": k[0] if k else None, "coins": k[2] if k else None})
+        log.info("UPDATED %s %s %s %s", key, n["id"], la, n["title"][:50])
+
+    async def poll(self, key: str, url: str, params: dict, period: float, offset: float = 0.0) -> None:
+        c = httpx.AsyncClient(timeout=5, headers={"Accept": "application/json"})
+        st, minute, slow_until, nxt = new_stats(), int(time.time() // 60), 0.0, time.time() + offset - period
+        await asyncio.sleep(offset)
+        while True:
+            nxt = max(nxt + period * (4 if time.time() < slow_until else 1), time.time())
+            sent = time.time()
+            try:
+                r = await c.get(url, params=params)
+                recv = time.time()
+                st["polls"] += 1
+                st["rtt"].append((recv - sent) * 1000)
+                cs = r.headers.get("cf-cache-status", "-")
+                st["cache"][cs] = st["cache"].get(cs, 0) + 1
+                if r.status_code == 429:
+                    st["r429"] += 1
+                    slow_until = time.time() + 600
+                    log.warning("%s: 429, slowing down for 10 min", key)
+                elif r.status_code == 200:
+                    ns = r.json()["data"]["notices"]
+                    if key not in self.known:
+                        self.known[key] = {n["id"] for n in ns}
+                        log.info("%s: %d notices known at start", key, len(ns))
+                    else:
+                        for n in ns:
+                            if n["id"] not in self.known[key]:
+                                self.known[key].add(n["id"])
+                                await self.on_new(key, n, recv, r, sent)
+                    for n in ns:
+                        self.on_update(key, n, recv)
+                else:
+                    st["err"] += 1
+            except (httpx.HTTPError, ValueError, KeyError) as e:
+                st["err"] += 1
+                log.warning("%s: %s", key, e)
+            m = int(time.time() // 60)
+            if m != minute:
+                self.flush_stats(key, minute, st)
+                st, minute = new_stats(), m
+            await asyncio.sleep(max(0.0, nxt - time.time()))
+
+    async def poll_markets(self, period: float) -> None:
+        key = "up_markets"
+        c = httpx.AsyncClient(timeout=5, headers={"Accept": "application/json", "Accept-Encoding": "gzip"})
+        etag, prev = None, None
+        st, minute, slow_until, nxt = new_stats(), int(time.time() // 60), 0.0, time.time()
+        while True:
+            nxt = max(nxt + period * (4 if time.time() < slow_until else 1), time.time())
+            sent = time.time()
+            try:
+                r = await c.get(MARKETS, params={"isDetails": "true"}, headers={"If-None-Match": etag} if etag else {})
+                recv = time.time()
+                st["polls"] += 1
+                st["rtt"].append((recv - sent) * 1000)
+                m_ = re.search(r"sec=(\d+)", r.headers.get("remaining-req", ""))
+                sec = int(m_.group(1)) if m_ else None
+                if sec is not None:
+                    st["min_sec"] = sec if st["min_sec"] is None else min(st["min_sec"], sec)
+                if r.status_code == 304:
+                    st["n304"] += 1
+                elif r.status_code == 200:
+                    etag = r.headers.get("etag")
+                    cur = {x["market"]: x for x in r.json()}
+                    if prev is None:
+                        log.info("%s: %d markets known at start (%d KRW)", key, len(cur), sum(k.startswith("KRW-") for k in cur))
+                    else:
+                        await self.market_diff(prev, cur, recv, sent)
+                    prev = cur
+                elif r.status_code == 429:
+                    st["r429"] += 1
+                    slow_until = time.time() + 600
+                    log.warning("%s: 429, slowing down for 10 min", key)
+                else:
+                    st["err"] += 1
+                if sec is not None and sec <= 2:
+                    nxt = max(nxt, time.time() + 1.0)
+            except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+                st["err"] += 1
+                log.warning("%s: %s", key, e)
+            m = int(time.time() // 60)
+            if m != minute:
+                self.flush_stats(key, minute, st)
+                st, minute = new_stats(), m
+            await asyncio.sleep(max(0.0, nxt - time.time()))
+
+    async def market_diff(self, prev: dict, cur: dict, seen: float, sent: float) -> None:
+        base = {"seen_ms": round(seen * 1000, 1), "poll_sent_ms": round(sent * 1000, 1)}
+        added = sorted(set(cur) - set(prev))
+        if added:
+            coins = sorted({k.split("-", 1)[1] for k in added})
+            insts, tick = await self.tickers_for(coins)
+            rec = {"type": "new_markets", **base, "markets": added, "coins": coins, "okx": insts, "tickers": tick,
+                   "names": {k: cur[k].get("english_name") for k in added}}
+            self.write("markets.jsonl", rec)
+            log.info("NEW MARKETS %s okx %s", added, insts)
+        removed = sorted(set(prev) - set(cur))
+        if removed:
+            self.write("markets.jsonl", {"type": "removed_markets", **base, "markets": removed})
+            log.info("REMOVED MARKETS %s", removed)
+        common = set(cur) & set(prev)
+        warn = sorted(k for k in common if (cur[k].get("market_event") or {}).get("warning") != (prev[k].get("market_event") or {}).get("warning"))
+        if warn:                                     # the official investment warning: log at once, with OKX prices
+            coins = sorted({k.split("-", 1)[1] for k in warn})
+            insts, tick = await self.tickers_for(coins)
+            self.write("markets.jsonl", {"type": "warning_changes", **base, "okx": insts, "tickers": tick,
+                                         "changes": {k: [(prev[k].get("market_event") or {}).get("warning"),
+                                                         (cur[k].get("market_event") or {}).get("warning")] for k in warn}})
+            log.info("WARNING CHANGES %s okx %s", warn, insts)
+        # Automatic caution flags flap between polls (thin BTC/USDT markets, maybe out-of-sync backends): KRW markets
+        # only, logged once the new state has been returned by two polls in a row.
+        for k in common:
+            if not k.startswith("KRW-"):
+                continue
+            new = (cur[k].get("market_event") or {}).get("caution")
+            if new == self.caution_ok.get(k, (prev[k].get("market_event") or {}).get("caution")):
+                self.caution_pending.pop(k, None)
+                continue
+            p = self.caution_pending.get(k)
+            if p and p[0] == new:
+                old = self.caution_ok.get(k, (prev[k].get("market_event") or {}).get("caution"))
+                self.caution_ok[k] = new
+                self.caution_pending.pop(k, None)
+                self.write("markets.jsonl", {"type": "krw_caution", "market": k, "first_seen_ms": p[1], **base,
+                                             "on": sorted(f for f, v in (new or {}).items() if v and not (old or {}).get(f)),
+                                             "off": sorted(f for f, v in (old or {}).items() if v and not (new or {}).get(f))})
+            else:
+                self.caution_pending[k] = (new, base["seen_ms"])
+
+
+async def okx_loop(w: Watch) -> None:
+    while True:
+        await asyncio.sleep(600)
+        await w.refresh_okx()
+
+
+async def amain(a: argparse.Namespace) -> None:
+    w = Watch(a.out)
+    await w.refresh_okx()
+    log.info("watching Upbit: market list every %.2f s, trade notices every %.2f s, all notices every %s s; %d OKX perps",
+             a.markets_s, a.trade_s, a.all_s or "-", len(w.okx_perps))
+    trade = {"os": "web", "page": 1, "per_page": 20, "category": "trade"}
+    tasks = [okx_loop(w), w.poll_markets(a.markets_s), w.poll("up_trade", LIST, trade, a.trade_s)]
+    if a.trade2_s > 0:
+        tasks.append(w.poll("up_trade2", LIST2, trade, a.trade2_s, offset=a.trade2_s / 2))
+    if a.all_s > 0:
+        tasks.append(w.poll("up_all", LIST, {**trade, "category": "all"}, a.all_s))
+    await asyncio.gather(*tasks)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--markets-s", type=float, default=0.5)
+    ap.add_argument("--trade-s", type=float, default=8.0)
+    ap.add_argument("--trade2-s", type=float, default=0.0)
+    ap.add_argument("--all-s", type=float, default=0.0)
+    a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    asyncio.run(amain(a))
+
+
+if __name__ == "__main__":
+    main()

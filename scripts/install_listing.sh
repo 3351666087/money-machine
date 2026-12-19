@@ -10,7 +10,7 @@
 #
 # 规则：research/2026-12-19_毫秒实验室_Upbit上币登记.md；参数和硬上限：configs/listing.toml、src/moneymachine/listing/config.py。
 # 账本在 /opt/money-machine/app/runs/real/listing（纸面 paper/，模拟盘 demo/）。
-# 真钱前先跑一次：python -m moneymachine.listing setup-leverage --yes（每个永续设好逐仓杠杆）。
+# --live 会先在主账户上把候选永续设为逐仓 10 倍（setup-leverage --yes），再以真钱模式启动。
 set -euo pipefail
 HOST="${1:-}"
 MODE="${2:-}"
@@ -81,6 +81,10 @@ case "${MODE}" in
     if ! grep -q '^MM_PERP_API_KEY=.' ${APP}/.env 2>/dev/null; then
       echo "服务器 .env 里没有 MM_PERP_API_KEY" >&2; exit 3
     fi
+    echo "---- 给候选永续设好逐仓杠杆（开仓时就不用再花一次请求）----"
+    runuser -u mm -- env HOME=/opt/money-machine LD_LIBRARY_PATH=/opt/money-machine/lib \
+      .venv/bin/python -m moneymachine.listing setup-leverage --config configs/listing.toml --yes 2>&1 | grep -v " INFO " | tail -3 \
+      || echo "（有的没设上：开仓时程序会再设）"
     systemctl enable money-machine-listing.service >/dev/null; systemctl restart money-machine-listing.service
     echo "已以真钱模式启动" ;;
   --demo|--paper)

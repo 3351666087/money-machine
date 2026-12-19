@@ -40,7 +40,7 @@ prices a taker order sent at that moment would have met.
 
 Writes OUT/seen.jsonl (new notices), OUT/markets.jsonl (market list changes) and OUT/polls.jsonl (one line per source
 per minute: polls, 304s, errors, 429s, round trip p50/p90 ms, cache status, lowest Remaining-Req). Clock: chrony/NTP.
-  python -m moneymachine.mslab.ann_watch --out DIR [--markets-s 0.5] [--trade-s 8] [--trade2-s 0] [--all-s 0] [--tg-s 2]
+  python -m moneymachine.mslab.ann_watch --out DIR [--markets-s 0.5] [--trade-s 8] [--trade2-s 0] [--all-s 0] [--tg-s 1]
 """
 from __future__ import annotations
 
@@ -459,7 +459,7 @@ def main() -> None:
     ap.add_argument("--trade-s", type=float, default=8.0)
     ap.add_argument("--trade2-s", type=float, default=0.0)
     ap.add_argument("--all-s", type=float, default=0.0)
-    ap.add_argument("--tg-s", type=float, default=2.0)
+    ap.add_argument("--tg-s", type=float, default=1.0)
     ap.add_argument("--feeds-env", default=FEEDS_ENV)
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

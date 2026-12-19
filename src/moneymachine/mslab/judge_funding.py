@@ -17,8 +17,10 @@ Funding and OKX's snapshot instant (see core.Lab):
   batch 3 runs in a lab that charges at its own flow trigger (~ the onset reading); all four readings are computed
   from its episodes the same way.
 Pass rule (registration): >= 30 entries (>= 20 for the 0.3% variants), mean > 0 and t > 2; fail: 30 entries, mean <= 0.
-Which reading counts follows the demo test of the snapshot rule (probe_snapshot_steps.py): T if OKX charges at T,
-break if it charges at processing; until then every reading is shown.
+Which reading counts: break. The demo test of the snapshot rule (probe_snapshot_steps.py, 2026-12-19 08:00 UTC,
+coin-margined BTC-USD-SWAP and ETH-USD-SWAP) was charged on the size held from T+46 ms to T+1.5 s, not on the size held
+at T (bills booked at T+258 and T+337 ms); the 04:00 UTC test of an alt hour said the same. OKX charges at processing at
+every hour, so verdict_T is printed for reference only.
 Onsets and breaks are cached in OUT/sim/onsets.json and breaks.json (recordings are kept 48 h).
 """
 from __future__ import annotations
@@ -226,12 +228,13 @@ def main() -> None:
             m, sd = g[col].mean(), g[col].std(ddof=1) if len(g) > 1 else float("nan")
             row[col] = round(m, 1)
             row[f"t_{col[4:]}"] = round(m / (sd / np.sqrt(len(g))), 2) if len(g) > 1 and sd > 0 else None
-        for rd in ("T", "break"):                               # the reading that counts follows the demo test
+        for rd in ("T", "break"):                               # break counts (demo test 2026-12-19 08:00 UTC)
             m, tt = row[f"net_{rd}"], row[f"t_{rd}"]
             row[f"verdict_{rd}"] = ("PASS" if len(g) >= need and m > 0 and tt is not None and tt > 2
                                     else "FAIL" if len(g) >= 30 and m <= 0 else "running")
         out.append(row)
     print(pd.DataFrame(out).to_string(index=False))
+    print("the verdict that counts is verdict_break: OKX charges funding when it processes each contract, not at T")
 
 
 if __name__ == "__main__":

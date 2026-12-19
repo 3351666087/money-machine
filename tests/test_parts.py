@@ -334,7 +334,8 @@ def test_monitor_email_channel(monkeypatch):
             got["login"] = (user, pw)
 
         def send_message(self, msg):
-            got["msg"] = (msg["Subject"], msg["To"], msg.get_content().strip())
+            got["msg"] = (msg["Subject"], msg["To"], msg.get_body(("plain",)).get_content().strip())
+            got["html"] = msg.get_body(("html",)).get_content()
 
     monkeypatch.setattr(monitor.smtplib, "SMTP_SSL", FakeSMTP)
     for k in ("MM_ALERT_PUSHPLUS_TOKEN", "MM_ALERT_FEISHU_WEBHOOK", "MM_ALERT_WEBHOOK", "MM_ALERT_EMAIL_TO",
@@ -343,8 +344,10 @@ def test_monitor_email_channel(monkeypatch):
     monkeypatch.setenv("MM_ALERT_SMTP_USER", "me@example.com")
     monkeypatch.setenv("MM_ALERT_SMTP_PASSWORD", "abcd efgh ijkl mnop")
     assert monitor.send("【刷钱机测试】", "ok") == ["email"]
+    html = got.pop("html")
     assert got == {"host": ("smtp.gmail.com", 465), "login": ("me@example.com", "abcdefghijklmnop"),
                    "msg": ("【刷钱机测试】", "me@example.com", "ok")}
+    assert "#101014" in html and "刷钱机测试" in html and ">ok<" in html     # the same message, in black and gold
 
 
 def test_gonogo_uses_each_strategys_own_control(tmp_path):

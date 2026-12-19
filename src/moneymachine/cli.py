@@ -204,19 +204,36 @@ def cmd_execlab(args) -> None:
 
 
 def cmd_monitor(args) -> None:
-    from moneymachine.monitor import COMBO_ROOT, PERP_ROOT, REAL_ROOT, daily_summary, funding_line, run_once, send
+    import json
+    import time
+    from functools import partial
+
+    from moneymachine import dailyreport
+    from moneymachine.monitor import (ANN_DIR, LISTING_ROOT, PERP_ROOT, funding_stats, live_checks, run_once, send,
+                                      unresolved)
 
     load_env_file()
     cfg = load_config(args.config)
-    if args.summary:
-        send("【刷钱机日报】", daily_summary(cfg.db_path, real_root=REAL_ROOT, funding=funding_line, combo_root=COMBO_ROOT,
-                                           perp_root=PERP_ROOT))
+    state_path = cfg.db_path.parent / "monitor_state.json"
+
+    def report(*, digest, unresolved, now_ms):
+        return dailyreport.build(now=now_ms / 1000, perp_root=PERP_ROOT, listing_root=LISTING_ROOT, ann=ANN_DIR,
+                                 digest=digest, unresolved=unresolved, funding=funding_stats)
+
+    if args.summary or args.preview:
+        st = json.loads(state_path.read_text()) if state_path.exists() else {}
+        title, text, html = report(digest=st.get("digest") or [], unresolved=unresolved(st.get("open") or {},
+                                   st.get("msgs") or {}), now_ms=int(time.time() * 1000))
+        if args.preview:
+            Path(args.preview).write_text(dailyreport.html_document(title, html))
+            print(title, text, sep="\n")
+            return
+        print("sent via:", send(title, text, html=html) or ["journal-only"])
         return
     if args.test:
         print("sent via:", send("【刷钱机测试】", "监控通道工作正常。") or ["journal-only"])
         return
-    print(run_once(cfg.db_path, cfg.db_path.parent / "monitor_state.json", collect_dir=Path("store/ml/collect"),
-                   real_root=REAL_ROOT, funding=funding_line, combo_root=COMBO_ROOT, perp_root=PERP_ROOT))
+    print(run_once(None, state_path, perp_root=PERP_ROOT, checks=partial(live_checks), report=report))
 
 
 def cmd_ml_gate(args) -> None:
@@ -263,6 +280,7 @@ def main(argv: list[str] | None = None) -> None:
     mo = add("monitor", cmd_monitor, "health checks + alerts (run every few minutes by a systemd timer)")
     mo.add_argument("--summary", action="store_true", help="send the daily summary now")
     mo.add_argument("--test", action="store_true", help="send a test message through the configured channels")
+    mo.add_argument("--preview", metavar="FILE", help="write the daily report as HTML to FILE (sends nothing)")
 
     add("execlab", cmd_execlab, "v4: shadow post-only orders next to the paper rebalances (never trades)")
     add("okx-check", cmd_okx_check, "read-only OKX account check (needs MM_OKX_* in .env; never trades)")

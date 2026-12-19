@@ -23,3 +23,6 @@ vendor/
 share/
 ARCHIVED_ON_DRIVE.txt
 scripts/archive_*.sh
+
+# rendered daily-report previews (real account figures)
+previews/

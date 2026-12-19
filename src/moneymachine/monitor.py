@@ -34,6 +34,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import smtplib
 import sqlite3
@@ -55,6 +56,12 @@ COMBO_ROOT = Path("runs/real/combo")         # the combination trial on the demo
 COMBO_TIMER = "money-machine-combo.timer"
 PERP_ROOT = Path("runs/real/perp2x")         # the perp trend account on the OKX main account (real money)
 PERP_TIMER = "money-machine-perp.timer"
+LISTING_ROOT = Path("runs/real/listing")     # the Upbit listing follower (real money), relative to the app
+ANN_DIR = Path("/opt/money-machine/mslab/ann")
+# What runs since 2026-12-19 (the paper / ML / options / combo lines were retired that day), with the level a stopped
+# unit alerts at: the real-money program and the notice watcher push at once, the rest waits for the daily report.
+LIVE_UNITS = (("money-machine-listing", "crit"), ("mm-mslab-ann", "crit"), ("mm-mslab-tgweb", "warn"),
+              ("mm-mslab-urec", "warn"), ("mm-mslab", "warn"), ("mm-mslab-depth", "warn"))
 NAMES = {"ML_v2": "机器学习策略", "S0_hold_btc": "买入持有BTC", "P0_placebo": "随机对照组",
          "A1a_smoothed": "探索组·信号平滑", "P2_placebo_smoothed": "随机对照·平滑",
          "B1b_concentrated": "探索组·小资金集中", "P1_placebo_concentrated": "随机对照·小资金集中",
@@ -178,6 +185,36 @@ def check(db_path: Path, *, now_ms: int, since_ms: int,
     return alerts
 
 
+def live_checks(*, now_ms: int, since_ms: int, open_keys=(), probe=None, listing_root: Path = LISTING_ROOT,
+                ann: Path = ANN_DIR, mem_frac: float = 0.85, mem_clear: float = 0.75, disk_min_gb: float = 2.0,
+                disk_path: str = "/") -> list[Alert]:
+    """The checks since 2026-12-19: the live units, the perp timer, disk, and the listing follower with its feeds
+    (the perp account's own checks are added by run_once)."""
+    probe = probe or {}
+    state = probe.get("state", service_state)
+    memory = probe.get("memory", service_memory)
+    alerts: list[Alert] = []
+    for unit, level in LIVE_UNITS:
+        st = state(unit)
+        if st != "active":
+            alerts.append(Alert(f"svc:{unit}", level, f"服务 {unit} 状态是 {st}"))
+        cur, mx = memory(unit)
+        if mx and cur / mx > (mem_clear if f"mem:{unit}" in open_keys else mem_frac):
+            alerts.append(Alert(f"mem:{unit}", "warn", f"{unit} 实际内存 {cur / 2**20:.0f}MB（不含文件缓存），已到上限的 {cur / mx:.0%}"))
+    if not probe.get("timer_enabled", timer_enabled)(PERP_TIMER):
+        alerts.append(Alert("timer:perp", "crit", "永续趋势的定时器没有启用：不会再调仓"))
+    free = probe.get("disk_free", lambda p: shutil.disk_usage(p).free)(disk_path)
+    if free < disk_min_gb * 2**30:
+        alerts.append(Alert("disk", "warn", f"磁盘只剩 {free / 2**30:.1f}GB"))
+    try:
+        from moneymachine.listing import watch as lw
+
+        alerts += [Alert(*x) for x in lw.problems(listing_root, ann, now=now_ms / 1000, since=since_ms / 1000)]
+    except Exception as e:  # noqa: BLE001 — being unable to read it is itself the alert
+        alerts.append(Alert("listing:watch", "crit", f"上币跟随的账本读不出来：{type(e).__name__}: {str(e)[:120]}"))
+    return alerts
+
+
 def real_alerts(root: Path, *, now_ms: int, since_ms: int, enabled: bool) -> list[Alert]:
     """The trend account's ledger (its own file and clock in seconds); silent when it is not installed."""
     from moneymachine.realtrade import watch
@@ -185,38 +222,47 @@ def real_alerts(root: Path, *, now_ms: int, since_ms: int, enabled: bool) -> lis
     return [Alert(*p) for p in watch.problems(root, now=now_ms / 1000, since=since_ms / 1000, enabled=enabled)]
 
 
-def funding_line(now_ms: int, fetch=None, *, level: float = 0.10, need_days: int = 14) -> str:
+def funding_stats(now_ms: int, fetch=None, *, level: float = 0.10, need_days: int = 14) -> dict:
     """Funding actually settled on the BTC and ETH perps, annualised: the gross yield of a spot-long /
     perp-short carry before costs. The re-evaluation trigger is fixed in
     research/2026-10-15_刷钱机v4_结果.md §5: the two coins' 30-day average at or above ``level`` on each of
-    the last ``need_days`` days."""
+    the last ``need_days`` days. ``{"missing": coin}`` when a coin's history has gaps."""
+    if fetch is None:
+        from moneymachine.market.okx_rest import OkxRest
+
+        fetch = OkxRest().funding_recent
+    span = 30 + need_days
+    rates = {c: fetch(f"{c}-USDT-SWAP", now_ms - (span + 1) * DAY) for c in ("BTC", "ETH")}
+    for c, rows in rates.items():
+        if not rows or min(t for t, _ in rows) > now_ms - span * DAY + DAY or max(t for t, _ in rows) < now_ms - DAY:
+            return {"missing": c}
+
+    def ann(c: str, end: int, days: int) -> float:
+        return sum(r for t, r in rates[c] if end - days * DAY <= t < end) / days * 365
+
+    def both(end: int) -> float:
+        return (ann("BTC", end, 30) + ann("ETH", end, 30)) / 2
+
+    run = 0
+    while run < need_days and both(now_ms - run * DAY) >= level:
+        run += 1
+    return {"ann": {c: {7: ann(c, now_ms, 7), 30: ann(c, now_ms, 30)} for c in ("BTC", "ETH")},
+            "both": both(now_ms), "run": run, "level": level, "need_days": need_days}
+
+
+def funding_line(now_ms: int, fetch=None, *, level: float = 0.10, need_days: int = 14) -> str:
+    """funding_stats as one line of the old daily summary."""
     try:
-        if fetch is None:
-            from moneymachine.market.okx_rest import OkxRest
-
-            fetch = OkxRest().funding_recent
-        span = 30 + need_days
-        rates = {c: fetch(f"{c}-USDT-SWAP", now_ms - (span + 1) * DAY) for c in ("BTC", "ETH")}
-        for c, rows in rates.items():
-            if not rows or min(t for t, _ in rows) > now_ms - span * DAY + DAY or max(t for t, _ in rows) < now_ms - DAY:
-                return f"资金费观察：{c} 的数据不完整，今天不计算"
-
-        def ann(c: str, end: int, days: int) -> float:
-            return sum(r for t, r in rates[c] if end - days * DAY <= t < end) / days * 365
-
-        def both(end: int) -> float:
-            return (ann("BTC", end, 30) + ann("ETH", end, 30)) / 2
-
-        run = 0
-        while run < need_days and both(now_ms - run * DAY) >= level:
-            run += 1
-        head = "；".join(f"{c} 7 天 {ann(c, now_ms, 7):+.1%}、30 天 {ann(c, now_ms, 30):+.1%}" for c in ("BTC", "ETH"))
+        st = funding_stats(now_ms, fetch, level=level, need_days=need_days)
+        if "missing" in st:
+            return f"资金费观察：{st['missing']} 的数据不完整，今天不计算"
+        head = "；".join(f"{c} 7 天 {st['ann'][c][7]:+.1%}、30 天 {st['ann'][c][30]:+.1%}" for c in ("BTC", "ETH"))
         rule = f"两者 30 天平均 ≥ {level:.0%}，连续 {need_days} 天"
-        if run >= need_days:
-            return (f"【需要处理】资金费重评条件已满足（{rule}），现在 {both(now_ms):+.1%}："
+        if st["run"] >= need_days:
+            return (f"【需要处理】资金费重评条件已满足（{rule}），现在 {st['both']:+.1%}："
                     f"按 v4 结果第 5 节重评资金费套利。{head}（年化）")
-        tail = f"已连续 {run} 天达到" if run else "未达到"
-        return f"资金费观察（年化）：{head}。重评条件（{rule}）：{tail}，现在 {both(now_ms):+.1%}"
+        tail = f"已连续 {st['run']} 天达到" if st["run"] else "未达到"
+        return f"资金费观察（年化）：{head}。重评条件（{rule}）：{tail}，现在 {st['both']:+.1%}"
     except Exception as e:  # noqa: BLE001 — a failed lookup must not cost the daily report
         return f"资金费观察：查询失败 — {type(e).__name__}: {str(e)[:120]}"
 
@@ -302,7 +348,7 @@ def _post(url: str, **kw) -> None:
         raise RuntimeError(f"rejected: code {code} {j.get('msg', '')}")
 
 
-def _email(title: str, text: str) -> None:
+def _email(title: str, text: str, html: str | None = None) -> None:
     from email.message import EmailMessage
 
     user = os.environ["MM_ALERT_SMTP_USER"]
@@ -310,26 +356,46 @@ def _email(title: str, text: str) -> None:
     msg["Subject"], msg["From"] = title, user
     msg["To"] = os.environ.get("MM_ALERT_EMAIL_TO") or user
     msg.set_content(text)
+    if html:
+        from moneymachine.dailyreport import html_document
+
+        msg.add_alternative(html_document(title, html), subtype="html")
     with smtplib.SMTP_SSL(os.environ.get("MM_ALERT_SMTP_HOST", "smtp.gmail.com"), 465, timeout=20) as s:
         s.login(user, os.environ["MM_ALERT_SMTP_PASSWORD"].replace(" ", ""))  # Gmail shows it in groups of 4
         s.send_message(msg)
 
 
-def send(title: str, text: str) -> list[str] | None:
+def _rich(title: str, text: str, html: str | None) -> str | None:
+    """The HTML for e-mail and PushPlus: the daily report's own, else the message in the report's black and gold."""
+    if html:
+        return html
+    try:
+        from moneymachine.dailyreport import message_html
+
+        return message_html(title, text)
+    except Exception:  # noqa: BLE001 — plain text still goes out
+        return None
+
+
+def send(title: str, text: str, html: str | None = None) -> list[str] | None:
     """Channels that delivered: [] = every configured channel failed (run_once retries);
-    None = nothing configured (journal only, nothing to retry)."""
+    None = nothing configured (journal only, nothing to retry). ``html`` (a fragment) goes to e-mail and PushPlus;
+    without it they get the text in the same black-and-gold frame."""
     body = f"{title}\n{text}"
+    rich = _rich(title, text, html)
+    push = re.sub(r"<!--pre-->.*?<!--/pre-->", "", rich, flags=re.S) if rich else None
     channels = []
     if url := os.environ.get("MM_ALERT_FEISHU_WEBHOOK"):
         channels.append(("feishu", lambda u=url: _post(u, json={"msg_type": "text", "content": {"text": body}})))
     if tok := os.environ.get("MM_ALERT_PUSHPLUS_TOKEN"):
         channels.append(("pushplus", lambda: _post("https://www.pushplus.plus/send",
-                                                   json={"token": tok, "title": title, "content": text})))
+                                                   json={"token": tok, "title": title, "content": push or text,
+                                                         "template": "html" if push else "txt"})))
     if url := os.environ.get("MM_ALERT_WEBHOOK"):
         channels.append(("webhook", lambda u=url: _post(u, content=body.encode(), headers={
             "Title": title.encode("utf-8").decode("latin-1", "ignore")})))
     if os.environ.get("MM_ALERT_SMTP_USER") and os.environ.get("MM_ALERT_SMTP_PASSWORD"):
-        channels.append(("email", lambda: _email(title, text)))
+        channels.append(("email", lambda: _email(title, text, rich)))
     sent = []
     for name, deliver in channels:
         try:
@@ -345,14 +411,27 @@ def send(title: str, text: str) -> list[str] | None:
 
 def run_once(db_path: Path, state_path: Path, *, collect_dir: Path | None = None, summary_after_min: int = 40,
              now_ms: int | None = None, probe=None, sender=send, real_root: Path | None = None, funding=None,
-             combo_root: Path | None = None, perp_root: Path | None = None) -> dict:
+             combo_root: Path | None = None, perp_root: Path | None = None, checks=None, report=None) -> dict:
+    """One monitor pass. ``checks(now_ms=, since_ms=, open_keys=)`` replaces the paper-ledger checks and
+    ``report(digest=, unresolved=, now_ms=) -> (title, text, html)`` the text-only daily summary (both since
+    2026-12-19; db_path may then be None)."""
     now_ms = now_ms or int(time.time() * 1000)
     state = _load_state(state_path, now_ms)
     # look back: event rows carry their own ts but become visible only when the ledger commits, up to
     # minutes later. Re-reading is harmless, event keys stay in "open" while they are in the window.
     since_ms = state.get("last_run", now_ms - 600_000) - EVENT_LOOKBACK_MS
-    alerts = check(db_path, now_ms=now_ms, since_ms=since_ms,
-                   collect_dir=collect_dir, probe=probe, open_keys=tuple(state["open"]))
+    if checks is not None:
+        alerts = checks(now_ms=now_ms, since_ms=since_ms, open_keys=tuple(state["open"]))
+        if state.get("checks") != "live":
+            # first pass of the 2026-12-19 checks: what only the retired checks (paper, ML, combo, T1c) kept open
+            # is dropped without a "recovered" line, and so is their part of the digest
+            keep = {a.key for a in alerts}
+            state["open"] = {k: v for k, v in state["open"].items() if k in keep}
+            state["digest"] = []
+            state["checks"] = "live"
+    else:
+        alerts = check(db_path, now_ms=now_ms, since_ms=since_ms,
+                       collect_dir=collect_dir, probe=probe, open_keys=tuple(state["open"]))
     if real_root is not None:
         try:
             alerts += real_alerts(real_root, now_ms=now_ms, since_ms=since_ms,
@@ -381,8 +460,9 @@ def run_once(db_path: Path, state_path: Path, *, collect_dir: Path | None = None
         state["okx_checked"] = now_ms
         line = okx_line()
         state["okx_alert"] = line if line and ("查询失败" in line or "read_only" not in line) else None
-        state["delisted"] = delisted_candidates()
-        state["candidates_n"] = len(_candidates())
+        paper = db_path is not None              # the candidate list belongs to the paper process
+        state["delisted"] = delisted_candidates() if paper else []
+        state["candidates_n"] = len(_candidates()) if paper else 0
     if state.get("okx_alert"):
         alerts.append(Alert("okx:api", "warn", state["okx_alert"]))
     alerts += candidate_alerts(state.get("delisted") or [], state.get("candidates_n") or 0)
@@ -420,9 +500,14 @@ def run_once(db_path: Path, state_path: Path, *, collect_dir: Path | None = None
     msgs = {k: v for k, v in msgs.items() if k in open_}
     if now_ms % DAY > summary_after_min * 60_000 and state.get("summary_day") != day:
         try:
-            text = daily_summary(db_path, real_root=real_root, funding=funding, combo_root=combo_root,
-                                 perp_root=perp_root)
-            if sender("【刷钱机日报】", text + _report_tail(digest, open_, msgs)) != []:
+            if report is not None:
+                title, text, html = report(digest=digest, unresolved=unresolved(open_, msgs), now_ms=now_ms)
+                ok = sender(title, text, html=html) != []
+            else:
+                text = daily_summary(db_path, real_root=real_root, funding=funding, combo_root=combo_root,
+                                     perp_root=perp_root)
+                ok = sender("【刷钱机日报】", text + _report_tail(digest, open_, msgs)) != []
+            if ok:
                 state["summary_day"] = day
                 digest = []
         except Exception as e:  # noqa: BLE001
@@ -433,6 +518,11 @@ def run_once(db_path: Path, state_path: Path, *, collect_dir: Path | None = None
     tmp.write_text(json.dumps(state))
     os.replace(tmp, state_path)
     return {"alerts": len(alerts), "sent": len(fresh), "recovered": len(recovered)}
+
+
+def unresolved(open_: dict, msgs: dict) -> list[str]:
+    """Problems still open, for the report (one-off events are in the digest already)."""
+    return sorted({msgs.get(k, k) for k in open_ if not k.startswith("event:")})
 
 
 def _report_tail(digest: list[str], open_: dict, msgs: dict, show: int = 40) -> str:

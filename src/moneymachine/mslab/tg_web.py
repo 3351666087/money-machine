@@ -225,26 +225,40 @@ async def join(profile: str, channel: str) -> int:
 
 
 # ── run ──────────────────────────────────────────────────────────────────────
+def channel_post(mid) -> int | None:
+    """Web K numbers a channel's messages 2**32 + the post id (t.me/CHANNEL/<post id>); checked on @CLWfeed 2026-12-19:
+    data-mid 4294967528 is post 232."""
+    try:
+        m = int(mid)
+    except (TypeError, ValueError):
+        return None
+    return m - 2**32 if m >= 2**32 else m
+
+
 async def run(profile: str, channel: str, out: str, reload_h: float) -> int:
     from playwright.async_api import async_playwright
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     f = open(out, "a", buffering=1, encoding="utf-8")
-    st = {"loaded_ms": time.time() * 1000, "posts": 0, "history": 0, "last_mid": None}
+    st = {"loaded_ms": time.time() * 1000, "posts": 0, "history": 0, "last_mid": None, "samples": 0}
 
     def emit(rec: dict) -> None:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     def on_post(mid: str, date: str, text: str) -> None:
         now = time.time() * 1000
+        post = channel_post(mid)
         try:
             date_ms = float(date) * 1000 if date else None
         except ValueError:
             date_ms = None
         old = date_ms is not None and date_ms < st["loaded_ms"] - 120_000
         st["history" if old else "posts"] += 1
+        if old and st["samples"] < 30:             # history, written once per process as "sample" (the watcher skips
+            st["samples"] += 1                     # them): lets the text and the message id be checked against t.me
+            emit({"type": "sample", "recv_ms": round(now, 1), "mid": mid, "post": post, "date": date_ms, "text": text[:4000]})
         if not old:
             st["last_mid"] = mid
-            emit({"type": "post", "recv_ms": round(now, 1), "mid": mid, "date": date_ms, "text": text[:4000]})
+            emit({"type": "post", "recv_ms": round(now, 1), "mid": mid, "post": post, "date": date_ms, "text": text[:4000]})
 
     async with async_playwright() as p:
         ctx, page = await browser(p, profile)

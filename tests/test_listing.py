@@ -772,3 +772,75 @@ def test_gate_refuses_a_signal_dated_in_the_future(tmp_path):
     f = Follower(make_cfg(tmp_path), mode="paper", public=FakePublic(), clock=lambda: 1_797_668_183.0)
     r = Record("x", "test", "up_list_tg", ("GALA",), 1_797_668_183.190317e9, True, "", None, None)
     assert "future" in (f._gate(r, 1_797_668_183.0) or "")
+
+
+# ── the live self-test (the user runs it; here against a fake exchange) ─────
+class FakeSelftestX:
+    """Fills at once; the position shows only after the first read (OKX's position list lags a fill)."""
+    def __init__(self, backstop_needs_position=False, autocxl_removes=False):
+        self.pos, self.algos, self.orders, self.calls = Decimal(0), {}, {}, []
+        self.reads_since_fill = 0
+        self.needs_pos, self.autocxl = backstop_needs_position, autocxl_removes
+
+    async def check(self):
+        return {"acct_level": "2", "pos_mode": "net_mode"}
+
+    async def positions(self, inst=None):
+        self.reads_since_fill += 1
+        shown = self.pos if self.reads_since_fill > 1 else Decimal(0)
+        return [{"inst": "XRP-USDT-SWAP", "pos": shown}] if shown else []
+
+    async def backstops(self, inst=None):
+        return [{"algo_id": a, "reduce_only": True, "ratio": "0.05", "inst": inst} for a in self.algos]
+
+    async def buy(self, inst, sz, cl):
+        self.calls.append(("buy", inst, sz))
+        self.pos, self.reads_since_fill = sz, 0
+        from moneymachine.listing.exchange import Fill
+        self.orders[cl] = Fill(cl, "filled", sz, Decimal("1.00"), Decimal("-0.0005"), 1, 1)
+
+    async def order(self, inst, cl):
+        return self.orders.get(cl)
+
+    async def backstop(self, inst, sz, ratio, cl):
+        from moneymachine.realtrade.exchange import TradeError
+        if self.needs_pos and self.reads_since_fill < 2:
+            raise TradeError("OKX error 1/51169: no position to reduce", "1", "51169")
+        self.calls.append(("backstop", inst, sz, ratio))
+        self.algos[f"A{len(self.algos)}"] = sz
+        return f"A{len(self.algos) - 1}"
+
+    async def close(self, inst, cl):
+        from moneymachine.listing.exchange import Fill
+        self.calls.append(("close", inst))
+        self.orders[cl] = Fill(cl, "filled", self.pos, Decimal("1.01"), Decimal("-0.0005"), 2, 2)
+        self.pos = Decimal(0)
+        if self.autocxl:
+            self.algos.clear()
+
+    async def cancel_backstops(self, inst, ids):
+        self.calls.append(("cancel", inst, tuple(ids)))
+        for a in ids:
+            self.algos.pop(a, None)
+
+
+@pytest.mark.parametrize("needs_pos,autocxl", [(False, False), (True, True)])
+def test_selftest_runs_the_order_path_and_leaves_nothing_behind(tmp_path, needs_pos, autocxl, capsys):
+    from moneymachine.listing.selftest import run
+    pub = FakePublic(coins=("AAA",), krw=("XRP",), extra=[okx_inst("XRP", ct="1")])
+    x = FakeSelftestX(backstop_needs_position=needs_pos, autocxl_removes=autocxl)
+    assert asyncio.run(run(x, pub, False, None, tmp_path / "s.jsonl")) == 0 and x.calls == []   # plan only
+    rc = asyncio.run(run(x, pub, True, None, tmp_path / "s.jsonl"))
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert x.pos == 0 and not x.algos and [c[0] for c in x.calls][0] == "buy" and x.calls[0][1] == "XRP-USDT-SWAP"
+    rows = [json.loads(line) for line in open(tmp_path / "s.jsonl")]
+    assert rows[-1]["rc"] == 0 and rows[-1]["pnl"] is not None
+    assert any(s["step"] == "backstop after close-position" and s["removed_by_okx"] is autocxl for s in rows[-1]["steps"])
+
+
+def test_selftest_never_picks_a_perp_the_follower_trades():
+    from moneymachine.listing.selftest import pick
+    pub = FakePublic(coins=("AAA",), krw=(), extra=[])
+    with pytest.raises(SystemExit):
+        asyncio.run(pick(pub, "AAA-USDT-SWAP"))

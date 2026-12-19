@@ -334,16 +334,21 @@ class Watch:
     async def tail_tgweb(self, key: str, channel: str, path: str) -> None:
         """Posts pushed to the official Telegram web client (tg_web.py run) -> the same handling as the t.me preview.
         seen = the browser's receive time; the tail adds at most ~20 ms (logged as tail_lag_ms)."""
-        pos, last_hb = None, 0.0
+        try:
+            pos = os.path.getsize(path)                 # there at start: only what comes after
+        except OSError:
+            pos = 0                                     # appears later: all of it
+        log.info("%s: tailing %s from byte %d", key, path, pos)
+        last_hb = 0.0
         while True:
             try:
                 size = os.path.getsize(path)
             except OSError:
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(0.2)
                 continue
-            if pos is None or size < pos:              # first open, or the file was replaced: start at its end
-                pos = size if pos is None else 0
-                log.info("%s: tailing %s from byte %d", key, path, pos)
+            if size < pos:                              # truncated or replaced
+                pos = 0
+                log.info("%s: %s was replaced; reading it from the start", key, path)
             if size == pos:
                 await asyncio.sleep(0.02)
                 continue
@@ -366,8 +371,14 @@ class Watch:
                 if r.get("type") != "post":
                     continue
                 recv = float(r.get("recv_ms") or time.time() * 1000) / 1000
-                await self.on_tg_text(key, channel, r.get("mid"), str(r.get("text") or ""), r.get("date"), recv,
-                                      {"tail_lag_ms": round(time.time() * 1000 - recv * 1000, 1)})
+                pid = r.get("post")
+                if pid is None:                         # Web K's data-mid is 2**32 + the channel's post id
+                    try:
+                        pid = int(r.get("mid")) % 2**32
+                    except (TypeError, ValueError):
+                        pid = r.get("mid")
+                await self.on_tg_text(key, channel, pid, str(r.get("text") or ""), r.get("date"), recv,
+                                      {"tail_lag_ms": round(time.time() * 1000 - recv * 1000, 1), "web_mid": r.get("mid")})
 
     async def poll_markets(self, period: float) -> None:
         key = "up_markets"

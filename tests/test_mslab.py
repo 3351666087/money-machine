@@ -402,8 +402,7 @@ def test_watcher_tails_telegram_web_posts_as_feed_clwweb(tmp_path):
     import time
     from moneymachine.mslab.ann_watch import Watch
 
-    feed = tmp_path / "tgweb.jsonl"
-    feed.write_text("")
+    feed = tmp_path / "tgweb.jsonl"                       # created only after the tail starts: read from byte 0
 
     async def fake_ticker(inst):
         return {"inst": inst, "last": 1.0}
@@ -417,15 +416,23 @@ def test_watcher_tails_telegram_web_posts_as_feed_clwweb(tmp_path):
         now = time.time() * 1000
         with open(feed, "a") as f:
             f.write(json.dumps({"type": "hb", "posts": 0, "state": "logged_in"}) + "\n")
-            f.write(json.dumps({"type": "post", "recv_ms": now, "mid": "234", "date": now,
+            f.write(json.dumps({"type": "sample", "recv_ms": now, "mid": "4294967528", "date": now - 9e7,
+                                "text": "UPBIT Listing Notice – $OLD"}) + "\n")
+            f.write(json.dumps({"type": "post", "recv_ms": now, "mid": str(2**32 + 234), "date": now,
                                 "text": "UPBIT Listing Notice – $AAA, $BBB\nDetected (UTC): 2026-12-19T02:30:05.940503Z"}) + "\n")
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.6)
         task.cancel()
         await w.okx.aclose()
         rows = [json.loads(x) for x in open(tmp_path / "seen.jsonl")]
         assert rows[0]["key"] == "clwweb" and rows[0]["kind"] == "up_list_tg" and rows[0]["first_of_keys"] is True
         assert rows[0]["coins"] == ["AAA", "BBB"] and rows[0]["okx"] == ["AAA-USDT-SWAP"] and rows[0]["id"] == "clwweb-234"
+        assert rows[0]["feed_web_mid"] == str(2**32 + 234)
         assert abs(rows[0]["seen_ms"] - now) < 1 and rows[0]["feed_detected_ms"] == 1797647405940.503
         assert rows[1]["type"] == "tickers" and "seen_ms" not in rows[1] and rows[1]["tickers"][0]["inst"] == "AAA-USDT-SWAP"
         assert len(rows) == 2
     asyncio.run(go())
+
+
+def test_web_k_message_id_maps_to_the_channel_post():
+    from moneymachine.mslab.tg_web import channel_post
+    assert channel_post("4294967528") == 232 and channel_post(233) == 233 and channel_post("x") is None

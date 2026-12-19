@@ -347,3 +347,48 @@ def test_funding_window_is_flat_before_the_settlement():
     assert ins and ins[0][2] == -1 and 1000 * MS <= ins[0][0] < 1200 * MS
     assert outs and 2500 * MS <= outs[0][0] < 3000 * MS
     assert fw.sx.p("X").qty == pytest.approx(0.0) and fw.sx.p("X").funding == 0
+
+
+def _bfade_run(strat_kw, okx_settles_at_T=False, rate=-0.005):
+    """Binance settles X at T = 5 s with `rate`; OKX settles at 3600 s (or at T too). Books every 50 ms to 70 s."""
+    from moneymachine.mslab import strategies as S
+    meta = S.Meta({"X": 1.0}, {"X": 0.01}, {"X": 1.0}, {"X": 1.0})
+    bf = S.BinanceFade("bf", ["X"], meta, notional=100.0, **strat_kw)
+    lab = Lab({"X": 1.0}, {"X": 0.01}, {"X": 1.0}, [bf])
+    okx_T = 5000.0 if okx_settles_at_T else 3_600_000.0
+    evs = [(0, "F", "X", -0.0001, okx_T, okx_T + 3_600_000, 0.0, 0),
+           (1 * MS, "Y", "X", rate, 5000.0, 100.0, 0.0, 0),
+           (4000 * MS + 1, "Y", "X", rate, 5000.0, 100.0, 0.0, 0),
+           (5200 * MS + 1, "Y", "X", -0.001, 3_605_000.0, 100.0, 0.0, 0)]      # after T: next settlement's estimate
+    evs += [(k * 50 * MS, "B", "X", 100.0, 10.0, 100.02, 10.0, 0) for k in range(1, 1400)]
+    for ev in sorted(evs, key=lambda e: e[0]):
+        lab.feed(ev)
+    ins = [x for x in bf.sx.fills if x[6] == "bf_in"]
+    outs = [x for x in bf.sx.fills if x[6] == "bf_out"]
+    return bf, ins, outs
+
+
+def test_binance_fade_takes_the_receiver_side_after_a_binance_only_settlement():
+    bf, ins, outs = _bfade_run({"side": "recv", "min_abs": 0.003, "delay_s": 1.0, "exit_s": 60.0})
+    assert len(ins) == 1 and ins[0][2] == 1                       # rate < 0: shorts paid, longs received -> long
+    assert 6000 * MS <= ins[0][0] < 6200 * MS                      # sent at T + 1 s, arrives 35 ms later
+    assert len(outs) == 1 and 65000 * MS <= outs[0][0] < 65200 * MS
+    assert bf.sx.p("X").qty == pytest.approx(0.0)
+
+
+def test_binance_fade_skips_when_okx_settles_too_or_the_rate_is_out_of_band():
+    _, ins, _ = _bfade_run({"side": "recv", "min_abs": 0.003}, okx_settles_at_T=True)
+    assert not ins
+    _, ins, _ = _bfade_run({"side": "recv", "min_abs": 0.003}, rate=-0.0025)
+    assert not ins
+    _, ins, _ = _bfade_run({"side": "recv", "min_abs": 0.002, "max_abs": 0.003}, rate=-0.0025)
+    assert len(ins) == 1
+    _, ins, _ = _bfade_run({"side": "recv", "min_abs": 0.002, "max_abs": 0.003}, rate=-0.005)
+    assert not ins
+
+
+def test_binance_follow_takes_the_payer_side_and_leaves_at_half_a_second():
+    bf, ins, outs = _bfade_run({"side": "pay", "min_abs": 0.003, "delay_s": 0.1, "exit_s": 0.5}, rate=0.004)
+    assert len(ins) == 1 and ins[0][2] == 1                       # rate > 0: longs paid -> payer side is long
+    assert 5100 * MS <= ins[0][0] < 5250 * MS
+    assert len(outs) == 1 and 5500 * MS <= outs[0][0] < 5650 * MS

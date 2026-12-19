@@ -4,7 +4,7 @@
   replay: python -m moneymachine.mslab.run replay --out DIR --batch batch1 [--from 2026-12-19T00] [--to ...]
 
 Live writes events to OUT/ev/ev_YYYYmmdd_HH.tsv.gz (hourly, kept KEEP_H hours), the fixed instrument list to
-OUT/universe.json (reused on restart so the forward test keeps one universe), per-strategy snapshots every
+OUT/universe.json (+ universe_ext.json for batch 4; reused on restart so a forward test keeps one universe), per-strategy snapshots every
 60 s to OUT/sim/summary.jsonl and every fill to OUT/sim/fills.csv. Each start is a new run_id; a restart starts
 all strategies flat (their earlier results stay in the files under the old run_id).
 """
@@ -23,20 +23,35 @@ import traceback
 
 from moneymachine.mslab import strategies as S
 from moneymachine.mslab.core import Lab
-from moneymachine.mslab.feed import binance_feed, fmt, lines, okx_feed, parse, universe
+from moneymachine.mslab.feed import binance_feed, binance_funding_feed, fmt, lines, okx_feed, parse, universe, universe_ext
 
 log = logging.getLogger("mslab")
-KEEP_H = 48
+KEEP_H = 30                 # was 48; the extended universe (batch 4) records ~1.5x more. Run the judges daily.
 
 
-def load_universe(out: str, refresh: bool = False) -> list[dict]:
+def load_universe(out: str, refresh: bool = False, ext: bool = False) -> list[dict]:
+    """The fixed lab universe (universe.json), plus the extended coins (universe_ext.json, ext=True) when a batch in
+    strategies.EXTENDED runs. Both files are written once and reused, so a forward test keeps its universe."""
     path = os.path.join(out, "universe.json")
     if os.path.exists(path) and not refresh:
-        return json.load(open(path))
-    u = universe()
-    os.makedirs(out, exist_ok=True)
-    json.dump(u, open(path, "w"), indent=1)
-    return u
+        u = json.load(open(path))
+    else:
+        u = universe()
+        os.makedirs(out, exist_ok=True)
+        json.dump(u, open(path, "w"), indent=1)
+    if not ext:
+        return u
+    pe = os.path.join(out, "universe_ext.json")
+    if os.path.exists(pe) and not refresh:
+        ue = json.load(open(pe))
+    else:
+        ue = universe_ext(u)
+        json.dump(ue, open(pe, "w"), indent=1)
+    return u + ue
+
+
+def wants_ext(batches: str) -> bool:
+    return any(b in S.EXTENDED for b in batches.split(","))
 
 
 def build(u: list[dict], batch: str, lat_out: float, lat_in: float):
@@ -45,7 +60,7 @@ def build(u: list[dict], batch: str, lat_out: float, lat_in: float):
     lot = {x["inst"]: x["lot"] for x in u}
     minsz = {x["inst"]: x["minsz"] for x in u}
     meta = S.Meta(ct, tick, lot, minsz)
-    strats = S.BATCHES[batch](meta, [x["inst"] for x in u], [])
+    strats = S.BATCHES[batch](meta, [x["inst"] for x in u if batch in S.EXTENDED or not x.get("ext")], [])
     lab = Lab(ct, tick, lot, strats, lat_out_ms=lat_out, lat_in_ms=lat_in, snapshot=S.SNAPSHOT.get(batch, "T"))
     return lab
 
@@ -124,13 +139,14 @@ class Reporter:
 
 
 async def live(args) -> None:
-    u = load_universe(args.out, args.refresh_universe)
+    u = load_universe(args.out, args.refresh_universe, wants_ext(args.batch))
     insts = [x["inst"] for x in u]
     labs = build_all(u, args.batch, args.lat_out, args.lat_in)
     run_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     w = Writer(args.out)
     rep = Reporter(args.out, labs, run_id) if labs else None
-    log.info("run %s: %d instruments, batch %s", run_id, len(insts), args.batch)
+    log.info("run %s: %d instruments (%d extended), batch %s", run_id, len(insts), sum(1 for x in u if x.get("ext")),
+             args.batch)
     stop = asyncio.Event()
     n = [0]
 
@@ -159,6 +175,7 @@ async def live(args) -> None:
 
     tasks = [asyncio.create_task(okx_feed(insts, emit, stop)),
              asyncio.create_task(binance_feed({x["bn"]: x["inst"] for x in u}, emit, stop)),
+             asyncio.create_task(binance_funding_feed({x["bn"]: x["inst"] for x in u}, emit, stop)),
              asyncio.create_task(stopper())]
     await stop.wait()
     for t in tasks:
@@ -170,7 +187,7 @@ async def live(args) -> None:
 
 
 def replay(args) -> dict:
-    u = load_universe(args.out)
+    u = load_universe(args.out, False, wants_ext(args.batch))
     labs = build_all(u, args.batch, args.lat_out, args.lat_in)
     files = sorted(glob.glob(os.path.join(args.out, "ev", "ev_*.tsv.gz")))
     if args.frm:

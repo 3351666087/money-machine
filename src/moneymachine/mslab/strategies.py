@@ -663,6 +663,86 @@ class FundingWindow(Strategy):
                     del self.exit_at[inst]
 
 
+class BinanceFade(Strategy):
+    """A Binance settlement with min_abs <= |Binance rate| < max_abs at a time when OKX does not settle that coin.
+    side="recv" (fade): at T + delay_s take on OKX the side that RECEIVED funding on Binance (rate < 0: long);
+    side="pay" (follow): the side that paid. IOC capped cap_bp through the touch; exit IOC at T + exit_s, retried
+    until flat.
+    Why (study_funding_bn_ticks.py, exploration, OKX and Binance ticks 2026-09-20 .. 12-18, |rate| >= 0.3%, 38 events,
+    7 coins, 16 coin-days, payer-signed bp): OKX follows Binance's settlement move for about half a second (+37 at
+    T+0.5 s, t 7.5; +1 at T+0.1 s), then gives it back. Receiver side T+1 s -> T+60 s: +52.6 gross, t 3.6 (3.35 by
+    coin-day), win 79%; lab coins +51.7 (n 26), other coins +54.6 (n 12). 0.2-0.3%: about 0. Payer side T+0.1 s ->
+    T+0.5 s: about +26 (lab coins) / +26 (others) from the path, never traded as such.
+    """
+
+    def __init__(self, name, insts, meta: Meta, side="recv", min_abs=0.003, max_abs=1.0, delay_s=1.0, exit_s=60.0,
+                 cap_bp=30.0, notional=10.0):
+        super().__init__(insts)
+        assert side in ("recv", "pay") and 0 <= delay_s < exit_s
+        self.name, self.meta, self.side, self.min_abs, self.max_abs = name, meta, side, min_abs, max_abs
+        self.delay, self.exit, self.cap, self.notional = int(delay_s * S), int(exit_s * S), cap_bp / 1e4, notional
+        self.sched: dict[str, dict[int, float]] = {}       # inst -> {Binance settlement ms: last rate pushed for it}
+        self.okx_t: dict[str, set[int]] = {}                # inst -> OKX settlement times seen (ms)
+        self.done: set[tuple[str, int]] = set()
+        self.exit_at: dict[str, int] = {}
+
+    def _size(self, inst, px):
+        raw = self.notional / (px * self.meta.ct[inst])
+        return round(max(self.meta.minsz[inst], fl(raw, self.meta.lot[inst])), 10)
+
+    def on_bfunding(self, t, inst, rate, t_settle_ms):
+        if t < t_settle_ms * 1_000_000:                      # a push after T is for the next settlement already
+            self.sched.setdefault(inst, {})[t_settle_ms] = rate
+
+    def on_funding(self, t, inst, rate, t_settle_ms, t_next_ms):
+        self.okx_t.setdefault(inst, set()).add(t_settle_ms)
+
+    def on_settled(self, t, inst, rate, t_settle_ms):
+        self.okx_t.setdefault(inst, set()).add(t_settle_ms)
+
+    def _check(self, t, inst):
+        sch = self.sched.get(inst)
+        if sch:
+            for T_ms, rate in list(sch.items()):
+                T = T_ms * 1_000_000
+                if t < T + self.delay:
+                    continue
+                del sch[T_ms]
+                if t >= T + self.delay + 5 * S or (inst, T_ms) in self.done:
+                    continue                                 # too late (feed gap) or already handled
+                self.done.add((inst, T_ms))
+                if not (self.min_abs <= abs(rate) < self.max_abs):
+                    continue
+                if any(abs(o - T_ms) < 5_000 for o in self.okx_t.get(inst, ())):
+                    continue                                 # OKX settles too: not a Binance-only settlement
+                if abs(self.sx.p(inst).qty) > 1e-12 or inst in self.exit_at:
+                    continue
+                b = self.lab.books.get(inst)
+                if b is None or math.isnan(b.bid):
+                    continue
+                pay = 1 if rate > 0 else -1                  # rate > 0: longs pay
+                side = -pay if self.side == "recv" else pay
+                px = b.ask * (1 + self.cap) if side > 0 else b.bid * (1 - self.cap)
+                self.sx.place(t, inst, side, self._size(inst, b.mid), px, "ioc", "bf_in")
+                self.exit_at[inst] = T + self.exit
+        ex = self.exit_at.get(inst)
+        if ex is not None and t >= ex:
+            qty = self.sx.p(inst).qty
+            if abs(qty) > 1e-12:
+                if not any(o.tag == "bf_out" for o in self.sx.open_orders(inst)):
+                    self.sx.place(t, inst, -1 if qty > 0 else 1, abs(qty), None, "ioc", "bf_out")
+            elif not self.sx.open_orders(inst):
+                del self.exit_at[inst]
+
+    def on_book(self, t, inst, b):
+        if inst in self.sched or inst in self.exit_at:
+            self._check(t, inst)
+
+    def on_timer(self, t):
+        for inst in set(self.sched) | set(self.exit_at):
+            self._check(t, inst)
+
+
 def batch1(meta: Meta, alts: list[str], controls: list[str]) -> list[Strategy]:
     allx = controls + alts
     return [
@@ -728,6 +808,20 @@ def batch3(meta: Meta, alts: list[str], controls: list[str]) -> list[Strategy]:
     ]
 
 
-SNAPSHOT = {"batch3": "flow"}      # batches not listed settle at T
+def batch4(meta: Meta, alts: list[str], controls: list[str]) -> list[Strategy]:
+    """Binance-only settlements (research/2026-12-19_毫秒实验室_第四批登记.md). Runs on the extended universe: the 77
+    lab coins plus every other OKX USDT perp with a Binance USDT-M perp of the same coin (universe_ext.json)."""
+    allx = controls + alts
+    return [
+        BinanceFade("bf_030_d1_x60", allx, meta, side="recv", min_abs=0.003, delay_s=1.0, exit_s=60.0),
+        BinanceFade("bf_030_d1_x30", allx, meta, side="recv", min_abs=0.003, delay_s=1.0, exit_s=30.0),
+        BinanceFade("bf_030_d2_x60", allx, meta, side="recv", min_abs=0.003, delay_s=2.0, exit_s=60.0),
+        BinanceFade("bf_020_d1_x60", allx, meta, side="recv", min_abs=0.002, max_abs=0.003, delay_s=1.0, exit_s=60.0),
+        BinanceFade("bfp_030_d0.1_x0.5", allx, meta, side="pay", min_abs=0.003, delay_s=0.1, exit_s=0.5),
+    ]
 
-BATCHES = {"batch1": batch1, "batch2": batch2, "batch3": batch3, "explore_dq": explore_dq}
+
+SNAPSHOT = {"batch3": "flow"}      # batches not listed settle at T
+EXTENDED = {"batch4"}              # batches that trade the extended universe (the others keep the 77 lab coins)
+
+BATCHES = {"batch1": batch1, "batch2": batch2, "batch3": batch3, "batch4": batch4, "explore_dq": explore_dq}

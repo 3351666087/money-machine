@@ -6,6 +6,7 @@ Events (tuples, local receive time first):
     (t_ns, "X", inst, bid, bsz, ask, asz, exch_ms)    Binance USDT-M best bid/ask of the same coin
     (t_ns, "L", inst, px, sz, side, 0.0, exch_ms)     OKX liquidation order, side +1 buy / -1 sell
     (t_ns, "F", inst, rate, fundingTime_ms, nextFundingTime_ms, 0.0, exch_ms)   OKX funding rate for the next settlement
+    (t_ns, "Y", inst, rate, settlement_ms, mark, 0.0, exch_ms)   Binance USDT-M funding rate for its next settlement
 
 Funding: when local time passes fundingTime, every position open in that instrument pays (long, rate > 0) or receives
 qty x ctVal x mid x rate, using the last rate pushed before the settlement.
@@ -277,6 +278,7 @@ class Strategy:
     def on_timer(self, t: int) -> None: ...
     def on_funding(self, t: int, inst: str, rate: float, t_settle_ms: int, t_next_ms: int) -> None: ...
     def on_settled(self, t: int, inst: str, rate: float, t_settle_ms: int) -> None: ...
+    def on_bfunding(self, t: int, inst: str, rate: float, t_settle_ms: int) -> None: ...
 
 
 class Lab:
@@ -376,6 +378,8 @@ class Lab:
                     s.on_liq(t, inst, ev[3], ev[4], int(ev[5]))
                 elif kind == "F":
                     s.on_funding(t, inst, ev[3], int(ev[4]), int(ev[5]))
+                elif kind == "Y":
+                    s.on_bfunding(t, inst, ev[3], int(ev[4]))
             except Exception:       # noqa: BLE001 - one bad strategy must not stop the others or the recorder
                 self._kill(s)
         if t >= self.next_timer:

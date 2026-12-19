@@ -1,6 +1,7 @@
 """Live public feeds for the millisecond lab: OKX bbo-tbt + trades + liquidation orders, Binance USDT-M bookTicker.
 
-Events are tuples (t_ns, kind, inst, a, b, c, d, exch_ms); see core.py. Funding: (t, "F", inst, rate, fundingTime ms,
+Events are tuples (t_ns, kind, inst, a, b, c, d, exch_ms); see core.py. Binance funding: (t, "Y", inst, rate,
+settlement ms, mark, 0, E). Funding: (t, "F", inst, rate, fundingTime ms,
 nextFundingTime ms, 0, ts), pushed by OKX every 30-90 s. Local receive time comes from
 time.time_ns() as each websocket message is read. Read-only public data, no keys.
 """
@@ -17,6 +18,7 @@ import websockets
 log = logging.getLogger("mslab.feed")
 OKX_WS = "wss://ws.okx.com:8443/ws/v5/public"
 BN_WS = "wss://fstream.binance.com/stream?streams="
+BN_MARKET_WS = "wss://fstream.binance.com/market/stream?streams="   # markPrice is only served here (checked 2026-12-19)
 
 
 def universe(min_vol_usd: float = 3e6, exclude=("BTC", "ETH")) -> list[dict]:
@@ -119,6 +121,68 @@ async def binance_feed(bn_to_inst: dict[str, str], emit, stop: asyncio.Event) ->
             log.warning("binance reconnect after %s: %s", type(e).__name__, e)
             emit((time.time_ns(), "G", "binance", 0.0, 0.0, 0.0, 0.0, 0))
             await asyncio.sleep(1)
+
+
+async def binance_funding_feed(bn_to_inst: dict[str, str], emit, stop: asyncio.Event) -> None:
+    """Binance USDT-M funding from markPrice@1s: r = the rate for the next settlement, T = its time. Event "Y"
+    (rate, settlement ms, mark price) when the rate moves >= 0.2 bp, the settlement time rolls, or 60 s passed."""
+    url = BN_MARKET_WS + "/".join(f"{s.lower()}@markPrice@1s" for s in bn_to_inst)
+    last: dict[str, tuple[float, int, int]] = {}
+    while not stop.is_set():
+        try:
+            async with websockets.connect(url, ping_interval=15, max_queue=None, max_size=2**22) as ws:
+                while not stop.is_set():
+                    raw = await asyncio.wait_for(ws.recv(), timeout=30)
+                    t = time.time_ns()
+                    d = json.loads(raw).get("data")
+                    if not d or d.get("r") in (None, ""):
+                        continue
+                    inst = bn_to_inst.get(d.get("s"))
+                    if inst is None:
+                        continue
+                    r, nt = float(d["r"]), int(d["T"])
+                    lr = last.get(inst)
+                    if lr and lr[1] == nt and abs(lr[0] - r) < 2e-5 and t - lr[2] < 60_000_000_000:
+                        continue
+                    last[inst] = (r, nt, t)
+                    emit((t, "Y", inst, r, float(nt), float(d["p"]), 0.0, int(d.get("E") or 0)))
+        except Exception as e:      # noqa: BLE001
+            log.warning("binance funding reconnect after %s: %s", type(e).__name__, e)
+            emit((time.time_ns(), "G", "binance_funding", 0.0, 0.0, 0.0, 0.0, 0))
+            await asyncio.sleep(1)
+
+
+def universe_ext(core: list[dict], min_vol_usd: float = 1e6, exclude=("BTC", "ETH")) -> list[dict]:
+    """OKX USDT perps outside `core` whose coin Binance USDT-M lists under the same base name, last prices within 3%
+    (a few tickers are different assets on the two venues), OKX 24h volume >= min_vol_usd. Marked ext=True."""
+    c = httpx.Client(timeout=30)
+    tk = {d["instId"]: d for d in c.get("https://www.okx.com/api/v5/market/tickers", params={"instType": "SWAP"}).json()["data"]}
+    ins = c.get("https://www.okx.com/api/v5/public/instruments", params={"instType": "SWAP"}).json()["data"]
+    bn = c.get("https://fapi.binance.com/fapi/v1/exchangeInfo").json()
+    bsyms = {s["symbol"] for s in bn["symbols"] if s.get("contractType") == "PERPETUAL" and s.get("status") == "TRADING"
+             and s.get("quoteAsset") == "USDT"}
+    bpx = {d["symbol"]: float(d["price"]) for d in c.get("https://fapi.binance.com/fapi/v1/ticker/price").json()}
+    have = {x["inst"] for x in core}
+    out = []
+    for i in ins:
+        iid = i["instId"]
+        if not iid.endswith("-USDT-SWAP") or i.get("state") != "live" or iid not in tk or iid in have:
+            continue
+        base = iid.split("-")[0]
+        sym = base + "USDT"
+        if base in exclude or sym not in bsyms or sym not in bpx:
+            continue
+        try:
+            last = float(tk[iid]["last"])
+            vol = float(tk[iid]["volCcy24h"]) * last
+        except (TypeError, ValueError):
+            continue
+        if vol < min_vol_usd or last <= 0 or abs(bpx[sym] / last - 1) > 0.03:
+            continue
+        out.append({"inst": iid, "bn": sym, "ct": float(i["ctVal"]), "tick": float(i["tickSz"]), "lot": float(i["lotSz"]),
+                    "minsz": float(i["minSz"]), "vol_usd": vol, "ext": True})
+    out.sort(key=lambda x: -x["vol_usd"])
+    return out
 
 
 def fmt(ev: tuple) -> str:

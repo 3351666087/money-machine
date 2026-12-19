@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import time
+import zipfile
 
 import httpx
 import numpy as np
@@ -41,8 +42,11 @@ def bn_aggtrades(c: httpx.Client, sym: str, t0: int, t1: int) -> pd.DataFrame:
     for _ in range(60):
         r = c.get("https://fapi.binance.com/fapi/v1/aggTrades", params={"symbol": sym, "startTime": start, "endTime": t1,
                                                                          "limit": 1000})
+        if r.status_code in (418, 429):
+            time.sleep(30)
+            continue
         d = r.json() if r.status_code == 200 else []
-        time.sleep(0.35)
+        time.sleep(0.6)                                  # aggTrades weight 20, limit 2400 a minute
         if not d:
             break
         rows += [(int(x["T"]), float(x["p"]), float(x["q"])) for x in d]
@@ -52,6 +56,55 @@ def bn_aggtrades(c: httpx.Client, sym: str, t0: int, t1: int) -> pd.DataFrame:
         if start > t1:
             break
     return pd.DataFrame(rows, columns=["ts", "px", "sz"]).drop_duplicates().sort_values("ts").reset_index(drop=True)
+
+
+def bn_archive_windows(sym: str, windows: list[tuple[int, int]], zdir: str) -> list[pd.DataFrame]:
+    """Binance USDT-M aggTrades for several [t0, t1] ms windows from the daily files on data.binance.vision (the REST
+    endpoint only searches the last 2 days). Each day's zip is downloaded once, read in chunks, then deleted."""
+    os.makedirs(zdir, exist_ok=True)
+    days = sorted({time.strftime("%Y-%m-%d", time.gmtime(t / 1000)) for w in windows for t in w})
+    parts: list[list[pd.DataFrame]] = [[] for _ in windows]
+    for day in days:
+        url = f"https://data.binance.vision/data/futures/um/daily/aggTrades/{sym}/{sym}-aggTrades-{day}.zip"
+        zp = os.path.join(zdir, f"{sym}-{day}.zip")
+        try:
+            with httpx.stream("GET", url, timeout=300) as r:
+                if r.status_code != 200:
+                    print("archive missing", sym, day, r.status_code, flush=True)
+                    continue
+                with open(zp, "wb") as fh:
+                    for chunk in r.iter_bytes(1 << 20):
+                        fh.write(chunk)
+            with zipfile.ZipFile(zp) as z:
+                first = z.open(z.namelist()[0]).readline().decode()
+            hdr = 0 if first[:1].isalpha() else None
+            names = ["agg_trade_id", "price", "quantity", "first_trade_id", "last_trade_id", "transact_time", "is_buyer_maker"]
+            for ch in pd.read_csv(zp, chunksize=400_000, header=hdr, names=None if hdr == 0 else names,
+                                  usecols=["price", "quantity", "transact_time"]):
+                tt = ch.transact_time.to_numpy()
+                for i, (a, b) in enumerate(windows):
+                    m = (tt >= a) & (tt <= b)
+                    if m.any():
+                        parts[i].append(pd.DataFrame({"ts": tt[m], "px": ch.price.to_numpy()[m], "sz": ch.quantity.to_numpy()[m]}))
+        finally:
+            if os.path.exists(zp):
+                os.remove(zp)
+    return [pd.concat(p).drop_duplicates().sort_values("ts").reset_index(drop=True) if p
+            else pd.DataFrame(columns=["ts", "px", "sz"]) for p in parts]
+
+
+def bn_trades(c: httpx.Client, sym: str, windows: list[tuple[int, int]], zdir: str) -> list[pd.DataFrame]:
+    """REST for windows in the last 30 h (the archive is published the next day), the archive for older ones."""
+    now = time.time() * 1000
+    out: list[pd.DataFrame | None] = [None] * len(windows)
+    old = [i for i, w in enumerate(windows) if w[1] < now - 30 * 3600_000]
+    for i, w in enumerate(windows):
+        if i not in old:
+            out[i] = bn_aggtrades(c, sym, *w)
+    if old:
+        for i, df in zip(old, bn_archive_windows(sym, [windows[i] for i in old], zdir)):
+            out[i] = df
+    return out
 
 
 def bn_symbols() -> dict[str, str]:
@@ -120,6 +173,16 @@ def main() -> None:
                 continue                                  # no OKX funding history: can't tell
             events.append((inst, sym, tag, r["t"] - r["t"] % 1000, r["f"]))
     print("Binance-only events", len(events), "coins", len({e[0] for e in events}), flush=True)
+    by_sym: dict[str, list[tuple[str, int]]] = {}
+    for inst, sym, tag, T, f in events:
+        pb = os.path.join(cdir, f"{inst}_{T}_bn.parquet")
+        if not os.path.exists(pb) or len(pd.read_parquet(pb)) == 0:
+            by_sym.setdefault(sym, []).append((inst, T))
+    for sym, evs in by_sym.items():
+        dfs = bn_trades(c, sym, [(T - 10_000, T + 70_000) for _, T in evs], os.path.join(a.all, "bn_zip"))
+        for (inst, T), df in zip(evs, dfs):
+            df.to_parquet(os.path.join(cdir, f"{inst}_{T}_bn.parquet"))
+        print("binance", sym, len(evs), "windows,", sum(len(d) for d in dfs), "trades", flush=True)
     res = []
     for k, (inst, sym, tag, T, f) in enumerate(sorted(events, key=lambda e: -abs(e[4]))):
         po, pb = os.path.join(cdir, f"{inst}_{T}_okx.parquet"), os.path.join(cdir, f"{inst}_{T}_bn.parquet")
@@ -128,11 +191,7 @@ def main() -> None:
         else:
             to = trades_around(api, inst, T)
             to.to_parquet(po)
-        if os.path.exists(pb):
-            tb = pd.read_parquet(pb)
-        else:
-            tb = bn_aggtrades(c, sym, T - 10_000, T + 70_000)
-            tb.to_parquet(pb)
+        tb = pd.read_parquet(pb)
         if k % 20 == 0:
             print(k, "/", len(events), inst, len(to), len(tb), flush=True)
         if len(to) < 10 or len(tb) < 10:

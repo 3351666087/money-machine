@@ -23,7 +23,7 @@ import numpy as np
 import pandas as pd
 
 from moneymachine.mslab.study_funding import Api
-from moneymachine.mslab.study_funding_bn_ticks import bn_aggtrades, last_px
+from moneymachine.mslab.study_funding_bn_ticks import bn_trades, last_px
 
 POINTS_S = (0.2, 1, 2, 5, 10, 30, 60, 120, 300, 600)
 DELAYS_S = (1, 2, 5, 10, 30)
@@ -35,6 +35,8 @@ def okx_trades(api: Api, inst: str, t0: int, t1: int) -> pd.DataFrame:
     rows, after = [], t1
     for _ in range(3000):
         d = api.get("/api/v5/market/history-trades", {"instId": inst, "type": "2", "after": str(after), "limit": 100}, gap=0.11)
+        if api.failed:
+            raise RuntimeError(f"OKX history-trades failed for {inst}")    # never cache a window with a hole
         if not d:
             break
         rows += [(int(x["ts"]), float(x["px"]), float(x["sz"])) for x in d]
@@ -74,11 +76,19 @@ def main() -> None:
             continue
         sym = cands[0][0]
         po, pb = os.path.join(cdir, f"{inst}_okx.parquet"), os.path.join(cdir, f"{inst}_bn.parquet")
-        to = pd.read_parquet(po) if os.path.exists(po) else okx_trades(api, inst, t0, t0 + 600_000)
-        if not os.path.exists(po):
+        if os.path.exists(po):
+            to = pd.read_parquet(po)
+        else:
+            try:
+                to = okx_trades(api, inst, t0, t0 + 600_000)
+            except RuntimeError as e:
+                print(e, flush=True)
+                continue
             to.to_parquet(po)
-        tb = pd.read_parquet(pb) if os.path.exists(pb) else bn_aggtrades(c, sym, t0 - 60_000, t0 + 600_000)
-        if not os.path.exists(pb):
+        if os.path.exists(pb) and len(pd.read_parquet(pb)):
+            tb = pd.read_parquet(pb)
+        else:
+            tb = bn_trades(c, sym, [(t0 - 60_000, t0 + 600_000)], os.path.join(a.out, "bn_zip"))[0]
             tb.to_parquet(pb)
         if len(to) < 20 or len(tb) < 20:
             print(inst, "too few trades", len(to), len(tb), flush=True)

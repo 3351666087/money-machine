@@ -29,8 +29,10 @@ class Api:
     def __init__(self):
         self.c = httpx.Client(timeout=20)
         self.last = 0.0
+        self.failed = False          # True when the last get() gave up after its retries (rate limit, outage)
 
     def get(self, path, params, gap=0.12):
+        self.failed = False
         for k in range(6):
             w = self.last + gap - time.time()
             if w > 0:
@@ -44,6 +46,7 @@ class Api:
             if j.get("code") == "0":
                 return j["data"]
             time.sleep(1 + k)
+        self.failed = True
         return []
 
 

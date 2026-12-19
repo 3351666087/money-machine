@@ -90,17 +90,36 @@ def main() -> None:
         if e.get("type") == "open_times":
             for c, v in e["times"].items():
                 markets[(e["id"], c)] = v.get("markets") or ""
+    # A relay / channel reported it first (id like 'clwtg1797...'): the polling record that follows (notice_id event,
+    # same coin set, within 15 min) brings Upbit's notice id, stated time and - for the channel - the market kind.
+    nid_ev = [e for e in ev if e.get("type") == "notice_id"]
+    link: dict = {}
+    for e in ev:
+        if e.get("type") == "notice" and not isinstance(e.get("id"), int):
+            cs = sorted(set(e.get("coins") or []))
+            link[e["id"]] = next((x for x in nid_ev if sorted(set(x.get("coins") or [])) == cs
+                                  and 0 <= (x.get("seen_ms") or 0) - (e.get("seen_ms") or 0) < 900_000), None)
+    unlinked = [k for k, v in link.items() if v is None]
+    if unlinked:
+        print("relay notices without a polling record (market unknown, not judged):", unlinked)
     rows = []
     for e in ev:
-        if e.get("type") != "notice" or e.get("kind") != "up_list_krw":
+        if e.get("type") != "notice":
             continue
+        lx = link.get(e["id"])
+        kind = (lx or {}).get("kind") if e.get("kind") == "up_list_tg" else e.get("kind")
+        if kind != "up_list_krw":
+            continue
+        nid = lx["id"] if lx else e["id"]
+        stated = e.get("stated_ms") or (lx or {}).get("stated_ms")
+        src = "poll" if isinstance(e["id"], int) else re.match(r"[a-z]+", str(e["id"])).group(0)
         for inst in e["insts"]:
             coin = inst.split("-")[0]
-            mk = markets.get((e["id"], coin))
+            mk = markets.get((nid, coin))
             if mk is not None and "KRW" not in mk:
                 continue                            # this coin gets BTC/USDT markets only
             T = trades(os.path.join(a.rec, f"n{e['id']}_{inst}.tsv.gz"))
-            r = {"rule": "F", "id": e["id"], "inst": inst, "seen_minus_stated_s": (e["seen_ms"] - e["stated_ms"]) / 1000 if e.get("stated_ms") else None,
+            r = {"rule": "F", "id": nid, "src": src, "inst": inst, "seen_minus_stated_s": (e["seen_ms"] - stated) / 1000 if stated else None,
                  "n_trades": len(T), "markets": mk}
             if len(T):
                 r.update(follower(T, e["seen_ms"]))

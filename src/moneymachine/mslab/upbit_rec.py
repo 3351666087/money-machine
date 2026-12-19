@@ -4,7 +4,8 @@ Candidates: OKX USDT perps whose coin has no Upbit KRW market (refreshed hourly 
 For all of them it keeps OKX trades and tickers (last, best bid/ask; pushed on every trade or top-of-book change, at
 most every 100 ms) in a RING_S ring buffer, so every event file starts before the event.
 Events, read from the watcher's files (ann_watch: OUT/seen.jsonl, OUT/markets.jsonl, tailed every 50 ms):
-  notice   a listing notice (up_list_krw / up_list_other) naming candidate coins: the ring buffer is written out and
+  notice   a listing notice (up_list_krw / up_list_other / up_list_tg = Telegram channel, market not yet known)
+           naming candidate coins, from whichever source reports it first: the ring buffer is written out and
            trades + tickers + books5 are recorded until +NOTICE_S -> REC/n{id}_{inst}.tsv.gz
            The notice body (pub-info, one request) gives each coin's trading start time on Upbit; it is read again when
            the watcher logs an update of the notice and 10 min before the start. Each stated start S is recorded from
@@ -297,7 +298,7 @@ class Rec:
                         continue
                     if name == "seen.jsonl" and r.get("type") == "update" and r.get("id") in self.notices:
                         asyncio.get_running_loop().create_task(self.read_body(r["id"]))
-                    elif name == "seen.jsonl" and r.get("kind") in ("up_list_krw", "up_list_other") and r.get("first_of_keys"):
+                    elif name == "seen.jsonl" and r.get("kind") in ("up_list_krw", "up_list_other", "up_list_tg") and r.get("first_of_keys"):
                         asyncio.get_running_loop().create_task(self.on_notice(r))
                     elif (name == "seen.jsonl" and r.get("kind") in ("up_list_krw", "up_list_other") and isinstance(r.get("id"), int)
                           and r["id"] not in self.notices and r.get("stated_ms")):
@@ -305,7 +306,7 @@ class Rec:
                         # record brings Upbit's notice id and stated time: read the body for the start times
                         self.notices[r["id"]] = {"coins": r.get("coins") or [], "kind": r.get("kind"), "stated_ms": r["stated_ms"]}
                         self.event_log({"type": "notice_id", "id": r["id"], "coins": r.get("coins"), "stated_ms": r["stated_ms"],
-                                        "seen_ms": r.get("seen_ms"), "key": r.get("key")})
+                                        "seen_ms": r.get("seen_ms"), "key": r.get("key"), "kind": r.get("kind")})
                         asyncio.get_running_loop().create_task(self.read_body(r["id"]))
                     elif name == "markets.jsonl" and r.get("type") == "new_markets":
                         asyncio.get_running_loop().create_task(self.on_market(r))

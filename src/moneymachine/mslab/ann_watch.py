@@ -25,6 +25,14 @@ the coin set first within 10 minutes:
         detectedTimestampUs, dispatchTimestampUs)
   pk    PKCryptolisting (wss://tokyo.pkcryptolisting.com, auth message; title, symbol - '***' on the free key -,
         category, detectedTime KST, url)
+  clwtg CryptoListing's public Telegram channel @CLWfeed (no key), read from its web preview
+        https://t.me/s/CLWfeed?after=<last post> every TG_S (default 2 s; ~20 KB). Each post: "UPBIT Listing Notice –
+        $A, $B" plus "Detected (UTC): <µs time>"; the channel posts 150 ms after their own detection. It names no
+        market, so an Upbit listing from it is kind up_list_tg (market unknown) until the polling record brings the
+        title. Measured 2026-12-19 on five Upbit notices (12-17..12-18): their detection - Upbit listed_at (whole
+        seconds) = +0.5..+1.8 s, against ~+4.5 s on average for one poll every 8 s.
+Listing records from all sources are deduplicated by coin set (any listing kind) within 10 minutes: the first source
+to report the coins gets first_of_keys and starts the recorder.
 Requests come from this one server; on HTTP 429 a source is polled 4x slower for 10 minutes.
 A notice / market change is 'seen' at the local receive time of the first response that shows it (what exists at
 start-up is known, not new). For one with an OKX USDT perp it immediately reads the OKX ticker (last, bid, ask): the
@@ -32,7 +40,7 @@ prices a taker order sent at that moment would have met.
 
 Writes OUT/seen.jsonl (new notices), OUT/markets.jsonl (market list changes) and OUT/polls.jsonl (one line per source
 per minute: polls, 304s, errors, 429s, round trip p50/p90 ms, cache status, lowest Remaining-Req). Clock: chrony/NTP.
-  python -m moneymachine.mslab.ann_watch --out DIR [--markets-s 0.5] [--trade-s 8] [--trade2-s 0] [--all-s 0]
+  python -m moneymachine.mslab.ann_watch --out DIR [--markets-s 0.5] [--trade-s 8] [--trade2-s 0] [--all-s 0] [--tg-s 2]
 """
 from __future__ import annotations
 
@@ -42,6 +50,7 @@ import datetime as dt
 import json
 import logging
 import os
+import html
 import re
 import time
 
@@ -57,7 +66,12 @@ LIST2 = "https://api-manager.upbit.com/api/v1/announcements"
 FEEDS_ENV = "/opt/money-machine/mslab/feeds.env"
 CLW_WS = "wss://jp.cryptolisting.ws"
 PK_WS = "wss://tokyo.pkcryptolisting.com"
-LISTING = ("up_list_krw", "up_list_other")
+LISTING = ("up_list_krw", "up_list_other", "up_list_tg")
+TG_URL = "https://t.me/s/{}"
+TG_POST = re.compile(r'data-post="[^"/]+/(\d+)"(.*?)(?=data-post="|\Z)', re.S)
+TG_TEXT = re.compile(r'<div class="tgme_widget_message_text[^>]*>(.*?)</div>', re.S)
+TG_KIND = {"listing notice": "up_list_tg", "delisting notice": "up_delist", "caution designated": "up_caution",
+           "caution released": "up_caution_off"}
 MARKETS = "https://api.upbit.com/v1/market/all"
 OKX = "https://www.okx.com"
 log = logging.getLogger("ann_watch")
@@ -116,10 +130,10 @@ class Watch:
         return insts, (list(await asyncio.gather(*(self.ticker(i) for i in insts))) if insts else [])
 
     def first_coinset(self, kind: str | None, coins: list[str], seen: float) -> bool:
-        """True if no source has reported this (kind, coin set) in the last 10 minutes."""
+        """True if no source has reported this coin set as a listing (any listing kind) in the last 10 minutes."""
         if kind not in LISTING or not coins:
             return True
-        k = (kind, tuple(sorted(set(coins))))
+        k = ("listing", tuple(sorted(set(coins))))
         t = self.coinsets.get(k)
         if t is not None and seen - t < 600:
             return False
@@ -157,7 +171,8 @@ class Watch:
         first = self.first_coinset(kind, coins, seen) if kind in LISTING else False
         if nid is not None and first:
             self.first_seen.setdefault(nid, seen)
-        rec = {"key": key, "id": nid if nid is not None else f"{key}{int(seen * 1000)}", "title": title, "seen_ms": round(seen * 1000, 1),
+        rid = nid if nid is not None else (f"{key}-{extra['post']}" if extra.get("post") else f"{key}{int(seen * 1000)}")
+        rec = {"key": key, "id": rid, "title": title, "seen_ms": round(seen * 1000, 1),
                "first_of_keys": first, "kind": kind, "coins": coins, **{f"feed_{a}": b for a, b in extra.items()}}
         if kind in LISTING and first:
             insts, tick = await self.tickers_for(coins)
@@ -242,6 +257,63 @@ class Watch:
                 self.flush_stats(key, minute, st)
                 st, minute = new_stats(), m
             await asyncio.sleep(max(0.0, nxt - time.time()))
+
+    async def poll_tg(self, key: str, channel: str, period: float) -> None:
+        """A public Telegram channel through its web preview; new posts -> feeds.jsonl, Upbit ones -> on_feed."""
+        c = httpx.AsyncClient(timeout=8, transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"),
+                              headers={"Accept": "text/html", "Accept-Encoding": "gzip"})
+        last, st, minute, slow_until, nxt = None, new_stats(), int(time.time() // 60), 0.0, time.time()
+        while True:
+            nxt = max(nxt + period * (4 if time.time() < slow_until else 1), time.time())
+            sent = time.time()
+            try:
+                r = await c.get(TG_URL.format(channel), params={"after": last} if last else None)
+                recv = time.time()
+                st["polls"] += 1
+                st["rtt"].append((recv - sent) * 1000)
+                if r.status_code == 200:
+                    posts = sorted((int(pid), blk) for pid, blk in TG_POST.findall(r.text))
+                    if last is None:
+                        last = posts[-1][0] if posts else None
+                        log.info("%s: @%s, last post %s at start", key, channel, last)
+                    else:
+                        for pid, blk in posts:
+                            if pid > last:
+                                last = pid
+                                await self.on_tg_post(key, channel, pid, blk, recv, sent)
+                elif r.status_code == 429:
+                    st["r429"] += 1
+                    slow_until = time.time() + 600
+                    log.warning("%s: 429, slowing down for 10 min", key)
+                else:
+                    st["err"] += 1
+            except (httpx.HTTPError, ValueError) as e:
+                st["err"] += 1
+                log.warning("%s: %s", key, e)
+            m = int(time.time() // 60)
+            if m != minute:
+                self.flush_stats(key, minute, st)
+                st, minute = new_stats(), m
+            await asyncio.sleep(max(0.0, nxt - time.time()))
+
+    async def on_tg_post(self, key: str, channel: str, pid: int, blk: str, seen: float, sent: float) -> None:
+        m = TG_TEXT.search(blk)
+        text = html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>", "\n", m.group(1)))) if m else ""
+        tm = re.search(r'datetime="([^"]+)"', blk)
+        det = re.search(r"Detected \(UTC\):\s*([0-9T:.\-]+)Z?", text)
+        det_ms = (dt.datetime.fromisoformat(det.group(1)).replace(tzinfo=dt.timezone.utc).timestamp() * 1000) if det else None
+        self.write("feeds.jsonl", {"src": key, "recv_ms": round(seen * 1000, 1), "poll_sent_ms": round(sent * 1000, 1),
+                                   "post": f"{channel}/{pid}", "post_time": tm.group(1) if tm else None,
+                                   "detected_ms": det_ms, "raw": text[:2000]})
+        head = text.strip().split("\n", 1)[0]
+        h = re.match(r"(\w+)\s+(.+?)\s+[\u2013\-]\s+(.*)", head)
+        if not h or h.group(1).upper() != "UPBIT":
+            return
+        typ = h.group(2).strip().lower()
+        coins = re.findall(r"\$([A-Z0-9]+)", h.group(3))
+        await self.on_feed(key, head, coins, seen,
+                           {"kind_hint": TG_KIND.get(typ, typ.replace(" ", "_")), "post": pid, "detected_ms": det_ms,
+                            "poll_sent_ms": round(sent * 1000, 1)})
 
     async def poll_markets(self, period: float) -> None:
         key = "up_markets"
@@ -348,6 +420,8 @@ async def amain(a: argparse.Namespace) -> None:
         tasks.append(w.poll("up_trade2", LIST2, trade, a.trade2_s, offset=a.trade2_s / 2))
     if a.all_s > 0:
         tasks.append(w.poll("up_all", LIST, {**trade, "category": "all"}, a.all_s))
+    if a.tg_s > 0:
+        tasks.append(w.poll_tg("clwtg", "CLWfeed", a.tg_s))
     keys = {}
     if os.path.exists(a.feeds_env):
         for line in open(a.feeds_env):
@@ -385,6 +459,7 @@ def main() -> None:
     ap.add_argument("--trade-s", type=float, default=8.0)
     ap.add_argument("--trade2-s", type=float, default=0.0)
     ap.add_argument("--all-s", type=float, default=0.0)
+    ap.add_argument("--tg-s", type=float, default=2.0)
     ap.add_argument("--feeds-env", default=FEEDS_ENV)
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

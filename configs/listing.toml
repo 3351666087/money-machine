@@ -1,0 +1,26 @@
+# Upbit listing follower (rule F, research/2026-12-19_毫秒实验室_Upbit上币登记.md) on the user's OKX main account.
+# Code: src/moneymachine/listing/. The hard limits in src/moneymachine/listing/config.py cannot be raised from here
+# (a value above one is refused): exposure ≤ 5, iso_lever ≤ 10, ≤ 300 USDT notional and ≤ 60 USDT margin per event,
+# ≤ 6 events per UTC day, daily stop ≤ 30%, trail 2-8%, max hold ≤ 600 s. Never BTC/ETH (the trend program's).
+# No secrets here. Live keys: MM_PERP_API_KEY / MM_PERP_SECRET_KEY / MM_PERP_PASSPHRASE in the server's .env (the main
+# account's read + trade key, IP-bound, no withdraw); --demo uses MM_REAL_* (demo-trading keys).
+
+name = "LST"                                # client order id prefix
+root = "runs/real/listing"                  # ledger (paper: root/paper, demo: root/demo); STOP / FLATTEN files here
+ann = "/opt/money-machine/mslab/ann"        # ann_watch's output: seen.jsonl
+rec = "/opt/money-machine/mslab/urec"       # upbit_rec's events.jsonl: the notice body's markets per coin
+
+exposure = 3.0          # notional per event = 3 × E (E = USDT equity), split equally over the event's perps
+iso_lever = 10          # isolated leverage per perp = min(10, its maximum): margin = notional / 10, liquidation near −9.5%
+trail = 0.03            # exit after a 3% fall from the highest trade since the fill; exchange backstop at 5%
+max_hold_s = 600
+margin_buffer = 5.0     # the event's margin must fit in availEq − 5, else every leg shrinks
+max_events_day = 6
+daily_stop = 0.30       # no new entries for the rest of the UTC day once realised loss ≥ 30% of the day's starting E
+max_signal_age_s = 10   # a record read later than this after the watcher saw it is not traded
+max_detect_delay_s = 30 # nor one seen more than 30 s after Upbit published it
+retry_window_s = 1.5    # an entry filled below half is topped up once within 1.5 s of 'seen'
+balance_max_age_s = 60
+paper_equity = 47.83    # dry run only: the account's equity on 2026-12-19
+taker_fee = 0.0005      # dry run only: OKX VIP0 taker
+notify = true           # live / demo: push entries, exits and failures through the monitor's channels

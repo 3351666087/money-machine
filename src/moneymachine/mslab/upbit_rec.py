@@ -221,7 +221,8 @@ class Rec:
                         "stated_ms": rec.get("stated_ms"), "seen_ms": rec.get("seen_ms"), "rec_start_ms": now // 1_000_000,
                         "title": rec.get("title")})
         log.info("notice %s %s -> recording %s", nid, coins, insts)
-        await self.read_body(nid)
+        if isinstance(nid, int):
+            await self.read_body(nid)
 
     async def read_body(self, nid: int) -> None:
         n = self.notices.get(nid)
@@ -298,6 +299,14 @@ class Rec:
                         asyncio.get_running_loop().create_task(self.read_body(r["id"]))
                     elif name == "seen.jsonl" and r.get("kind") in ("up_list_krw", "up_list_other") and r.get("first_of_keys"):
                         asyncio.get_running_loop().create_task(self.on_notice(r))
+                    elif (name == "seen.jsonl" and r.get("kind") in ("up_list_krw", "up_list_other") and isinstance(r.get("id"), int)
+                          and r["id"] not in self.notices and r.get("stated_ms")):
+                        # a relay reported it first (recording already started under the relay's id); the polling
+                        # record brings Upbit's notice id and stated time: read the body for the start times
+                        self.notices[r["id"]] = {"coins": r.get("coins") or [], "kind": r.get("kind"), "stated_ms": r["stated_ms"]}
+                        self.event_log({"type": "notice_id", "id": r["id"], "coins": r.get("coins"), "stated_ms": r["stated_ms"],
+                                        "seen_ms": r.get("seen_ms"), "key": r.get("key")})
+                        asyncio.get_running_loop().create_task(self.read_body(r["id"]))
                     elif name == "markets.jsonl" and r.get("type") == "new_markets":
                         asyncio.get_running_loop().create_task(self.on_market(r))
             await asyncio.sleep(0.05)

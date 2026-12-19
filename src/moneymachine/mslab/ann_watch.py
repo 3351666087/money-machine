@@ -17,6 +17,14 @@ Two sources, each inside Upbit's own limits:
               A notice whose listed_at changes (Upbit updates the same notice, e.g. a new trading start time) is
               logged again with type "update".
   (up_all     category=all, off unless --all-s > 0)
+Third-party relays (keys in FEEDS_ENV, one per line: CLW_KEY=..., CLW_FAST_KEY=..., PK_KEY=...; each key is bound to this server's IPv4,
+so connections go out over IPv4). Every message is logged raw with its local receive time (OUT/feeds.jsonl); an Upbit
+listing becomes a 'seen' record like the polling ones (key clw / pk), with first_of_keys for whichever source reports
+the coin set first within 10 minutes:
+  clw   CryptoListing.ws (wss://jp.cryptolisting.ws, X-API-Key header; title, ticker, listingType, markets,
+        detectedTimestampUs, dispatchTimestampUs)
+  pk    PKCryptolisting (wss://tokyo.pkcryptolisting.com, auth message; title, symbol - '***' on the free key -,
+        category, detectedTime KST, url)
 Requests come from this one server; on HTTP 429 a source is polled 4x slower for 10 minutes.
 A notice / market change is 'seen' at the local receive time of the first response that shows it (what exists at
 start-up is known, not new). For one with an OKX USDT perp it immediately reads the OKX ticker (last, bid, ask): the
@@ -37,12 +45,19 @@ import os
 import re
 import time
 
+import socket
+
 import httpx
+import websockets
 
 from moneymachine.mslab.study_announce import STABLE, classify
 
 LIST = "https://pub-info.upbit.com/api/v1/announcements"
 LIST2 = "https://api-manager.upbit.com/api/v1/announcements"
+FEEDS_ENV = "/opt/money-machine/mslab/feeds.env"
+CLW_WS = "wss://jp.cryptolisting.ws"
+PK_WS = "wss://tokyo.pkcryptolisting.com"
+LISTING = ("up_list_krw", "up_list_other")
 MARKETS = "https://api.upbit.com/v1/market/all"
 OKX = "https://www.okx.com"
 log = logging.getLogger("ann_watch")
@@ -59,6 +74,7 @@ class Watch:
         self.known: dict[str, set[int]] = {}
         self.first_seen: dict[int, float] = {}
         self.listed_at: dict[int, str] = {}
+        self.coinsets: dict[tuple, float] = {}       # (kind, coins) -> first time any source reported it
         self.okx_perps: set[str] = set()
         self.okx_at = 0.0
         self.caution_ok: dict[str, dict] = {}
@@ -99,10 +115,22 @@ class Watch:
         insts = [f"{s}-USDT-SWAP" for s in dict.fromkeys(coins) if s not in STABLE and f"{s}-USDT-SWAP" in self.okx_perps]
         return insts, (list(await asyncio.gather(*(self.ticker(i) for i in insts))) if insts else [])
 
+    def first_coinset(self, kind: str | None, coins: list[str], seen: float) -> bool:
+        """True if no source has reported this (kind, coin set) in the last 10 minutes."""
+        if kind not in LISTING or not coins:
+            return True
+        k = (kind, tuple(sorted(set(coins))))
+        t = self.coinsets.get(k)
+        if t is not None and seen - t < 600:
+            return False
+        self.coinsets[k] = seen
+        return True
+
     async def on_new(self, key: str, n: dict, seen: float, resp: httpx.Response, sent: float) -> None:
         stated = int(dt.datetime.fromisoformat(n["first_listed_at"]).timestamp() * 1000)
-        first = n["id"] not in self.first_seen
-        if first:
+        k0 = classify("upbit", n["title"])
+        first = n["id"] not in self.first_seen and self.first_coinset(k0[0] if k0 else None, k0[2] if k0 else [], seen)
+        if n["id"] not in self.first_seen:
             self.first_seen[n["id"]] = seen
         rec = {"key": key, "id": n["id"], "title": n["title"], "category": n.get("category"),
                "stated_ms": stated, "listed_at": n.get("listed_at"), "seen_ms": round(seen * 1000, 1),
@@ -118,6 +146,50 @@ class Watch:
                 rec["tickers"] = tick
         self.write("seen.jsonl", rec)
         log.info("NEW %s %s +%d ms %s %s", key, n["id"], rec["seen_minus_stated_ms"], n["title"][:50], rec.get("okx", ""))
+
+    async def on_feed(self, key: str, title: str, tickers: list[str], seen: float, extra: dict) -> None:
+        """A relay's Upbit message. kind from the title if readable, else from the relay's own fields."""
+        k = classify("upbit", title) if title and "*" not in title else None
+        coins = [c.strip() for c in tickers if c and c.strip() and "*" not in c] or (k[2] if k else [])
+        kind = k[0] if k else extra.get("kind_hint")
+        m = re.search(r"[?&]id=(\d+)", extra.get("url") or "")
+        nid = int(m.group(1)) if m else None
+        first = self.first_coinset(kind, coins, seen) if kind in LISTING else False
+        if nid is not None and first:
+            self.first_seen.setdefault(nid, seen)
+        rec = {"key": key, "id": nid if nid is not None else f"{key}{int(seen * 1000)}", "title": title, "seen_ms": round(seen * 1000, 1),
+               "first_of_keys": first, "kind": kind, "coins": coins, **{f"feed_{a}": b for a, b in extra.items()}}
+        if kind in LISTING and first:
+            insts, tick = await self.tickers_for(coins)
+            rec.update(okx=insts, tickers=tick)
+        self.write("seen.jsonl", rec)
+        log.info("FEED %s %s first=%s %s %s", key, kind, first, coins, title[:50])
+
+    async def relay(self, key: str, url: str, headers: dict, auth: dict | None, parse) -> None:
+        while True:
+            try:
+                async with websockets.connect(url, additional_headers=headers, family=socket.AF_INET, ping_interval=15,
+                                              max_size=2**22, open_timeout=10) as ws:
+                    if auth:
+                        await ws.send(json.dumps(auth))
+                    log.info("%s: connected to %s", key, url)
+                    async for raw in ws:
+                        seen = time.time()
+                        txt = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+                        self.write("feeds.jsonl", {"src": key, "recv_ms": round(seen * 1000, 1), "raw": txt[:4000]})
+                        try:
+                            m = json.loads(txt)
+                        except ValueError:
+                            continue
+                        for msg in (m if isinstance(m, list) else [m]):
+                            if not isinstance(msg, dict) or "test" in str(msg.get("type", "")).lower():
+                                continue            # relays' test announcements: logged raw above, never an event
+                            got = parse(msg)
+                            if got:
+                                await self.on_feed(key, *got, seen)
+            except Exception as e:      # noqa: BLE001 - reconnect on anything
+                log.warning("%s: %s %s; reconnecting in 10 s", key, type(e).__name__, str(e)[:200])
+                await asyncio.sleep(10)
 
     def on_update(self, key: str, n: dict, seen: float) -> None:
         la = n.get("listed_at")
@@ -276,6 +348,33 @@ async def amain(a: argparse.Namespace) -> None:
         tasks.append(w.poll("up_trade2", LIST2, trade, a.trade2_s, offset=a.trade2_s / 2))
     if a.all_s > 0:
         tasks.append(w.poll("up_all", LIST, {**trade, "category": "all"}, a.all_s))
+    keys = {}
+    if os.path.exists(a.feeds_env):
+        for line in open(a.feeds_env):
+            k_, _, v = line.strip().partition("=")
+            if k_ and v and not k_.startswith("#"):
+                keys[k_.strip()] = v.strip().strip('"').strip("'")
+    if keys.get("CLW_KEY"):
+        def clw(m: dict):
+            if str(m.get("publisher", "")).lower() != "upbit":
+                return None
+            lt, mk = str(m.get("listingType", "")), str(m.get("markets", ""))
+            hint = ("up_list_krw" if "KRW" in mk else "up_list_other") if lt == "spot_listing" else lt or None
+            return (m.get("title") or "", str(m.get("ticker") or "").split(","),
+                    {"kind_hint": hint, "markets": mk, "listingType": lt, "detected_us": m.get("detectedTimestampUs"),
+                     "dispatch_us": m.get("dispatchTimestampUs"), "type": m.get("type")})
+        tasks.append(w.relay("clw", CLW_WS, {"X-API-Key": keys["CLW_KEY"]}, None, clw))
+    if keys.get("CLW_FAST_KEY"):                    # SpeedTrial key: +1 ms but title/ticker redacted -> timing only
+        tasks.append(w.relay("clwf", CLW_WS, {"X-API-Key": keys["CLW_FAST_KEY"]}, None, clw))
+    if keys.get("PK_KEY"):
+        def pk(m: dict):
+            if str(m.get("exchange", "")).lower() != "upbit" or not m.get("title"):
+                return None
+            return (m.get("title") or "", [str(m.get("symbol") or "")],
+                    {"kind_hint": None, "category": m.get("category"), "detected": m.get("detectedTime"), "url": m.get("url"),
+                     "type": m.get("type")})
+        tasks.append(w.relay("pk", PK_WS, {}, {"type": "auth", "key": keys["PK_KEY"], "exchange": "Upbit"}, pk))
+    log.info("relays: %s", [k_ for k_ in ("CLW_KEY", "CLW_FAST_KEY", "PK_KEY") if keys.get(k_)] or "none (no keys in %s)" % a.feeds_env)
     await asyncio.gather(*tasks)
 
 
@@ -286,6 +385,7 @@ def main() -> None:
     ap.add_argument("--trade-s", type=float, default=8.0)
     ap.add_argument("--trade2-s", type=float, default=0.0)
     ap.add_argument("--all-s", type=float, default=0.0)
+    ap.add_argument("--feeds-env", default=FEEDS_ENV)
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)

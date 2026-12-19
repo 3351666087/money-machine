@@ -392,3 +392,40 @@ def test_binance_follow_takes_the_payer_side_and_leaves_at_half_a_second():
     assert len(ins) == 1 and ins[0][2] == 1                       # rate > 0: longs paid -> payer side is long
     assert 5100 * MS <= ins[0][0] < 5250 * MS
     assert len(outs) == 1 and 5500 * MS <= outs[0][0] < 5650 * MS
+
+
+def test_watcher_tails_telegram_web_posts_as_feed_clwweb(tmp_path):
+    """tg_web.py run writes posts to a file; the watcher turns an Upbit listing post into a first listing record
+    (kind up_list_tg, the channel's detection time), writes it before the OKX tickers, and skips heartbeats."""
+    import asyncio
+    import json
+    import time
+    from moneymachine.mslab.ann_watch import Watch
+
+    feed = tmp_path / "tgweb.jsonl"
+    feed.write_text("")
+
+    async def fake_ticker(inst):
+        return {"inst": inst, "last": 1.0}
+
+    async def go():
+        w = Watch(str(tmp_path))
+        w.okx_perps = {"AAA-USDT-SWAP"}
+        w.ticker = fake_ticker
+        task = asyncio.create_task(w.tail_tgweb("clwweb", "CLWfeed", str(feed)))
+        await asyncio.sleep(0.1)
+        now = time.time() * 1000
+        with open(feed, "a") as f:
+            f.write(json.dumps({"type": "hb", "posts": 0, "state": "logged_in"}) + "\n")
+            f.write(json.dumps({"type": "post", "recv_ms": now, "mid": "234", "date": now,
+                                "text": "UPBIT Listing Notice – $AAA, $BBB\nDetected (UTC): 2026-12-19T02:30:05.940503Z"}) + "\n")
+        await asyncio.sleep(0.3)
+        task.cancel()
+        await w.okx.aclose()
+        rows = [json.loads(x) for x in open(tmp_path / "seen.jsonl")]
+        assert rows[0]["key"] == "clwweb" and rows[0]["kind"] == "up_list_tg" and rows[0]["first_of_keys"] is True
+        assert rows[0]["coins"] == ["AAA", "BBB"] and rows[0]["okx"] == ["AAA-USDT-SWAP"] and rows[0]["id"] == "clwweb-234"
+        assert abs(rows[0]["seen_ms"] - now) < 1 and rows[0]["feed_detected_ms"] == 1797647405940.503
+        assert rows[1]["type"] == "tickers" and "seen_ms" not in rows[1] and rows[1]["tickers"][0]["inst"] == "AAA-USDT-SWAP"
+        assert len(rows) == 2
+    asyncio.run(go())

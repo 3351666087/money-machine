@@ -40,7 +40,7 @@ prices a taker order sent at that moment would have met.
 
 Writes OUT/seen.jsonl (new notices), OUT/markets.jsonl (market list changes) and OUT/polls.jsonl (one line per source
 per minute: polls, 304s, errors, 429s, round trip p50/p90 ms, cache status, lowest Remaining-Req). Clock: chrony/NTP.
-  python -m moneymachine.mslab.ann_watch --out DIR [--markets-s 0.5] [--trade-s 8] [--trade2-s 0] [--all-s 0] [--tg-s 1]
+  python -m moneymachine.mslab.ann_watch --out DIR [--markets-s 0.5] [--trade-s 8] [--trade2-s 0] [--all-s 0] [--tg-s 1] [--tgweb FILE]
 """
 from __future__ import annotations
 
@@ -111,7 +111,10 @@ class Watch:
             return
         try:
             r = await self.okx.get("/api/v5/public/instruments", params={"instType": "SWAP"})
-            self.okx_perps = {x["instId"] for x in r.json()["data"] if x["instId"].endswith("-USDT-SWAP")}
+            # crypto perps only (instCategory "1"): OKX also lists stock ("3") and commodity ("4") USDT perps, and a
+            # coin's ticker can equal a stock's (2026-12-19: 288 crypto, 259 stock, 9 commodity)
+            self.okx_perps = {x["instId"] for x in r.json()["data"]
+                              if x["instId"].endswith("-USDT-SWAP") and str(x.get("instCategory", "1")) == "1"}
             self.okx_at = time.time()
         except (httpx.HTTPError, ValueError, KeyError) as e:
             log.warning("okx instruments: %s", e)
@@ -125,9 +128,16 @@ class Watch:
         except (httpx.HTTPError, ValueError, KeyError, IndexError) as e:
             return {"inst": inst, "error": str(e)}
 
-    async def tickers_for(self, coins: list[str]) -> tuple[list[str], list[dict]]:
-        insts = [f"{s}-USDT-SWAP" for s in dict.fromkeys(coins) if s not in STABLE and f"{s}-USDT-SWAP" in self.okx_perps]
-        return insts, (list(await asyncio.gather(*(self.ticker(i) for i in insts))) if insts else [])
+    def insts_for(self, coins: list[str]) -> list[str]:
+        return [f"{s}-USDT-SWAP" for s in dict.fromkeys(coins) if s not in STABLE and f"{s}-USDT-SWAP" in self.okx_perps]
+
+    async def tickers_after(self, key: str, rid, insts: list[str]) -> None:
+        """OKX tickers at the moment of a listing, written after the seen record (which the executor trades on) as
+        {"type": "tickers"}: no seen_ms, so readers of listing records skip it, and not "update" (upbit_rec reads a
+        notice body on those)."""
+        tick = list(await asyncio.gather(*(self.ticker(i) for i in insts)))
+        self.write("seen.jsonl", {"type": "tickers", "key": key, "id": rid, "t_ms": round(time.time() * 1000, 1),
+                                  "okx": insts, "tickers": tick})
 
     def first_coinset(self, kind: str | None, coins: list[str], seen: float) -> bool:
         """True if no source has reported this coin set as a listing (any listing kind) in the last 10 minutes."""
@@ -158,12 +168,11 @@ class Watch:
             # to this one (notice id, stated time, market kind) through them, and the listing executor reads the kind
             rec.update(kind=kind, side=side, coins=syms)
             if first:
-                insts, tick = await self.tickers_for(syms)
-                rec["okx"] = insts
-                if tick:
-                    rec["tickers"] = tick
+                rec["okx"] = self.insts_for(syms)
         self.write("seen.jsonl", rec)
         log.info("NEW %s %s +%d ms %s %s", key, n["id"], rec["seen_minus_stated_ms"], n["title"][:50], rec.get("okx", ""))
+        if k and first and rec.get("okx"):
+            await self.tickers_after(key, n["id"], rec["okx"])
 
     async def on_feed(self, key: str, title: str, tickers: list[str], seen: float, extra: dict) -> None:
         """A relay's Upbit message. kind from the title if readable, else from the relay's own fields."""
@@ -179,10 +188,11 @@ class Watch:
         rec = {"key": key, "id": rid, "title": title, "seen_ms": round(seen * 1000, 1),
                "first_of_keys": first, "kind": kind, "coins": coins, **{f"feed_{a}": b for a, b in extra.items()}}
         if kind in LISTING and first:
-            insts, tick = await self.tickers_for(coins)
-            rec.update(okx=insts, tickers=tick)
+            rec["okx"] = self.insts_for(coins)
         self.write("seen.jsonl", rec)
         log.info("FEED %s %s first=%s %s %s", key, kind, first, coins, title[:50])
+        if kind in LISTING and first and rec.get("okx"):
+            await self.tickers_after(key, rid, rec["okx"])
 
     async def relay(self, key: str, url: str, headers: dict, auth: dict | None, parse) -> None:
         while True:
@@ -304,10 +314,13 @@ class Watch:
         m = TG_TEXT.search(blk)
         text = html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>", "\n", m.group(1)))) if m else ""
         tm = re.search(r'datetime="([^"]+)"', blk)
+        await self.on_tg_text(key, channel, pid, text, tm.group(1) if tm else None, seen, {"poll_sent_ms": round(sent * 1000, 1)})
+
+    async def on_tg_text(self, key: str, channel: str, pid, text: str, post_time, seen: float, more: dict) -> None:
         det = re.search(r"Detected \(UTC\):\s*([0-9T:.\-]+)Z?", text)
         det_ms = (dt.datetime.fromisoformat(det.group(1)).replace(tzinfo=dt.timezone.utc).timestamp() * 1000) if det else None
-        self.write("feeds.jsonl", {"src": key, "recv_ms": round(seen * 1000, 1), "poll_sent_ms": round(sent * 1000, 1),
-                                   "post": f"{channel}/{pid}", "post_time": tm.group(1) if tm else None,
+        self.write("feeds.jsonl", {"src": key, "recv_ms": round(seen * 1000, 1), **more,
+                                   "post": f"{channel}/{pid}", "post_time": post_time,
                                    "detected_ms": det_ms, "raw": text[:2000]})
         head = text.strip().split("\n", 1)[0]
         h = re.match(r"(\w+)\s+(.+?)\s+[\u2013\-]\s+(.*)", head)
@@ -316,8 +329,45 @@ class Watch:
         typ = h.group(2).strip().lower()
         coins = re.findall(r"\$([A-Z0-9]+)", h.group(3))
         await self.on_feed(key, head, coins, seen,
-                           {"kind_hint": TG_KIND.get(typ, typ.replace(" ", "_")), "post": pid, "detected_ms": det_ms,
-                            "poll_sent_ms": round(sent * 1000, 1)})
+                           {"kind_hint": TG_KIND.get(typ, typ.replace(" ", "_")), "post": pid, "detected_ms": det_ms, **more})
+
+    async def tail_tgweb(self, key: str, channel: str, path: str) -> None:
+        """Posts pushed to the official Telegram web client (tg_web.py run) -> the same handling as the t.me preview.
+        seen = the browser's receive time; the tail adds at most ~20 ms (logged as tail_lag_ms)."""
+        pos, last_hb = None, 0.0
+        while True:
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                await asyncio.sleep(1.0)
+                continue
+            if pos is None or size < pos:              # first open, or the file was replaced: start at its end
+                pos = size if pos is None else 0
+                log.info("%s: tailing %s from byte %d", key, path, pos)
+            if size == pos:
+                await asyncio.sleep(0.02)
+                continue
+            with open(path, "rb") as f:
+                f.seek(pos)
+                chunk = f.read(size - pos)
+            end = chunk.rfind(b"\n")
+            if end < 0:
+                await asyncio.sleep(0.02)
+                continue
+            pos += end + 1
+            for line in chunk[:end].decode("utf-8", "replace").splitlines():
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("type") == "hb" and time.time() - last_hb > 600:
+                    last_hb = time.time()
+                    log.info("%s: alive, %s posts since start, state %s", key, r.get("posts"), r.get("state"))
+                if r.get("type") != "post":
+                    continue
+                recv = float(r.get("recv_ms") or time.time() * 1000) / 1000
+                await self.on_tg_text(key, channel, r.get("mid"), str(r.get("text") or ""), r.get("date"), recv,
+                                      {"tail_lag_ms": round(time.time() * 1000 - recv * 1000, 1)})
 
     async def poll_markets(self, period: float) -> None:
         key = "up_markets"
@@ -426,6 +476,8 @@ async def amain(a: argparse.Namespace) -> None:
         tasks.append(w.poll("up_all", LIST, {**trade, "category": "all"}, a.all_s))
     if a.tg_s > 0:
         tasks.append(w.poll_tg("clwtg", "CLWfeed", a.tg_s))
+    if a.tgweb:
+        tasks.append(w.tail_tgweb("clwweb", "CLWfeed", a.tgweb))
     keys = {}
     if os.path.exists(a.feeds_env):
         for line in open(a.feeds_env):
@@ -464,6 +516,8 @@ def main() -> None:
     ap.add_argument("--trade2-s", type=float, default=0.0)
     ap.add_argument("--all-s", type=float, default=0.0)
     ap.add_argument("--tg-s", type=float, default=1.0)
+    ap.add_argument("--tgweb", default="/opt/money-machine/mslab/ann/tgweb.jsonl",
+                    help="tg_web.py run's output to tail as feed clwweb ('' = off)")
     ap.add_argument("--feeds-env", default=FEEDS_ENV)
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")

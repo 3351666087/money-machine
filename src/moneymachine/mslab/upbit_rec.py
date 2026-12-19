@@ -114,6 +114,7 @@ class Rec:
                if m["market"].startswith("KRW-")}
         self.cands = {i["instId"].split("-")[0]: i["instId"] for i in ins
                       if i["instId"].endswith("-USDT-SWAP") and i.get("state") == "live"
+                      and str(i.get("instCategory", "1")) == "1"          # crypto only: no stock / commodity perps
                       and i["instId"].split("-")[0] not in krw and i["instId"].split("-")[0] not in STABLE}
         return sorted(self.cands.values())
 

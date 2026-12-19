@@ -152,12 +152,16 @@ class Watch:
                "poll_sent_ms": round(sent * 1000, 1), "cf_cache": resp.headers.get("cf-cache-status"),
                "age": resp.headers.get("age"), "cf_ray": resp.headers.get("cf-ray")}
         k = classify("upbit", n["title"])
-        if k and first:
+        if k:
             kind, side, syms = k
-            insts, tick = await self.tickers_for(syms)
-            rec.update(kind=kind, side=side, coins=syms, okx=insts)
-            if tick:
-                rec["tickers"] = tick
+            # kind and coins also when another source reported the coins first: upbit_rec links that source's record
+            # to this one (notice id, stated time, market kind) through them, and the listing executor reads the kind
+            rec.update(kind=kind, side=side, coins=syms)
+            if first:
+                insts, tick = await self.tickers_for(syms)
+                rec["okx"] = insts
+                if tick:
+                    rec["tickers"] = tick
         self.write("seen.jsonl", rec)
         log.info("NEW %s %s +%d ms %s %s", key, n["id"], rec["seen_minus_stated_ms"], n["title"][:50], rec.get("okx", ""))
 

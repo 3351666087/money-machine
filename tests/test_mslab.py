@@ -483,3 +483,97 @@ def test_watcher_reads_bithumb_and_binance_listing_posts_as_their_own_events(tmp
                        ("clwtg-7", "bt_list_tg", ["AAA"], False)]
         assert all(r["feed_detected_ms"] == 1797647405940.503 for r in rows if "seen_ms" in r)
     asyncio.run(go())
+
+
+def test_cryptolisting_messages_become_the_followers_kinds_and_nothing_else():
+    """clw_parse: the channel's population, read from the exchange's own title. Redacted (SpeedTrial), service and
+    unknown messages, delistings, Will Add, USDC-only and TradFi perps, BTC-market Bithumb listings give nothing."""
+    from moneymachine.mslab.ann_watch import clw_parse
+    base = {"type": "announcement", "detectedTimestampUs": 1797680000000000, "dispatchTimestampUs": 1797680000001000,
+            "abnormalDetectionLatency": False}
+    up = {**base, "publisher": "upbit", "listingType": "spot_listing", "ticker": "BICO,BMT", "markets": "KRW,USDT",
+          "title": "[거래] 비코(BICO), 비트마트(BMT) KRW, USDT 마켓 디지털 자산 추가"}
+    title, coins, x = clw_parse(up)
+    assert coins == ["BICO", "BMT"] and x["kind_hint"] == "up_list_krw" and x["detected_us"] == 1797680000000000
+    assert clw_parse({**up, "markets": "BTC,USDT"})[2]["kind_hint"] == "up_list_other"
+    assert clw_parse({k: v for k, v in up.items() if k != "markets"})[2]["kind_hint"] == "up_list_tg"
+    assert clw_parse({**up, "ticker": "", "title": "Upgrade your plan to see this announcement"}) is None
+    assert clw_parse({**up, "listingType": "spot_delisting"}) is None
+    bt = {**base, "publisher": "bithumb", "listingType": "spot_listing", "ticker": "IO",
+          "title": "[마켓 추가] 아이오넷(IO) 원화 마켓 추가"}
+    assert clw_parse(bt)[1:] == (["IO"], {**clw_parse(bt)[2], "kind_hint": "bt_list_tg"})
+    assert clw_parse({**bt, "title": "[마켓 추가] 아이오넷(IO) BTC 마켓 추가"}) is None
+    assert clw_parse({**bt, "ticker": "IO,ZZZ"})[1] == ["IO"]           # a coin the title does not name is dropped
+    bn = {**base, "publisher": "binance", "listingType": "spot_listing", "ticker": "AAA",
+          "title": "Binance Will List Aaa (AAA) with Seed Tag Applied"}
+    assert clw_parse(bn)[1] == ["AAA"] and clw_parse(bn)[2]["kind_hint"] == "bn_list_spot_tg"
+    assert clw_parse({**bn, "title": "Binance Will Add Aaa (AAA) on Earn, Buy Crypto, Convert & Margin"}) is None
+    fut = {**base, "publisher": "binance", "listingType": "futures_listing", "ticker": "1000CAT",
+           "title": "Binance Futures Will Launch USDⓈ-Margined 1000CATUSDT Perpetual Contract (2026-12-19)"}
+    assert clw_parse(fut)[1] == ["CAT"] and clw_parse(fut)[2]["kind_hint"] == "bn_list_perp_tg"
+    assert clw_parse({**fut, "ticker": "HYPE,TRX", "title": "Binance Futures Will Launch USDⓈ-Margined HYPEUSDC "
+                      "and TRXUSDC Perpetual Contracts"}) is None
+    assert clw_parse({**fut, "ticker": "USDBRL", "title": "Binance Futures Will Launch USDBRLUSDT USDⓈ-Margined "
+                      "TradFi Perpetual Contract"}) is None
+    for other in ({"type": "welcome", "tier": "FreeDelayed"}, {"type": "heartbeat", "timestampNs": 1},
+                  {"type": "changelog", "id": 1, "title": "New field"}, {**bn, "type": "test_announcement"},
+                  {**bn, "type": "announcement_v2"}, {**bn, "publisher": "robinhood", "listingType": "cex_listing"},
+                  "not a dict"):
+        assert clw_parse(other) is None
+
+
+def test_relay_hands_the_follower_real_listings_only(tmp_path):
+    """A local server plays CryptoListing (binary frames): welcome, changelog, heartbeat, a redacted announcement, an
+    Upbit KRW listing, and one whose ticker disagrees with its title. Only the listing is a first record, with the
+    relay's detection time as the follower reads it; the mismatch claims nothing; the channel's later post of the
+    same coins is not first; every frame is in feeds.jsonl; the key goes in the header."""
+    import asyncio
+    import json
+    import time
+    from websockets.asyncio.server import serve
+    from moneymachine.listing.rules import parse_seen
+    from moneymachine.mslab.ann_watch import Watch, clw_parse
+
+    now_us = int(time.time() * 1e6)
+    up = {"type": "announcement", "publisher": "upbit", "listingType": "spot_listing", "abnormalDetectionLatency": False}
+    msgs = [{"type": "welcome", "tier": "FreeDelayed", "expiresInSecs": 2592000},
+            {"type": "changelog", "id": 3, "title": "New optional field"},
+            {"type": "heartbeat", "timestampNs": now_us * 1000},
+            {**up, "ticker": "", "title": "Upgrade your plan", "markets": "KRW", "detectedTimestampUs": now_us},
+            {**up, "ticker": "AAA", "title": "에이(AAA) 신규 거래지원 안내 (KRW, BTC 마켓)", "markets": "KRW,BTC",
+             "detectedTimestampUs": now_us - 250_000, "dispatchTimestampUs": now_us - 5_000},
+            {**up, "ticker": "CCC", "title": "디(DDD), 씨(CCC) 신규 거래지원 안내 (KRW 마켓)", "markets": "KRW",
+             "detectedTimestampUs": now_us}]
+    keys = []
+
+    async def handler(ws):
+        keys.append(ws.request.headers.get("X-API-Key"))
+        for m in msgs:
+            await ws.send(json.dumps(m, ensure_ascii=False).encode())
+        await asyncio.sleep(5)
+
+    async def fake_ticker(inst):
+        return {"inst": inst, "last": 1.0}
+
+    async def go():
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = next(iter(server.sockets)).getsockname()[1]
+            w = Watch(str(tmp_path))
+            w.okx_perps = {"AAA-USDT-SWAP", "CCC-USDT-SWAP", "DDD-USDT-SWAP"}
+            w.ticker = fake_ticker
+            task = asyncio.create_task(w.relay("clw", f"ws://127.0.0.1:{port}", {"X-API-Key": "dsk_test"}, None,
+                                               clw_parse, ping=None))
+            await asyncio.sleep(0.8)
+            await w.on_tg_text("clwtg", "CLWfeed", 9, "UPBIT Listing Notice – $AAA\n\nDetected (UTC): "
+                               "2026-12-19T02:30:05.940503Z", None, time.time(), {})
+            task.cancel()
+            await w.okx.aclose()
+    asyncio.run(go())
+    rows = [r for r in (json.loads(x) for x in open(tmp_path / "seen.jsonl")) if "seen_ms" in r]
+    assert keys == ["dsk_test"]
+    assert [(r["key"], r["kind"], r["coins"], r["first_of_keys"]) for r in rows] == [
+        ("clw", "up_list_krw", ["AAA"], True), ("clw", "up_list_krw", ["CCC"], False), ("clwtg", "up_list_tg", ["AAA"], False)]
+    assert rows[0]["okx"] == ["AAA-USDT-SWAP"] and rows[1]["coin_mismatch"] == ["CCC", "DDD"] and "okx" not in rows[1]
+    rec = parse_seen(rows[0])
+    assert rec.detected_ms == (now_us - 250_000) / 1000 and rec.stated_ms is None and 0.2 < rec.detect_delay_s < 1.5
+    assert len([r for r in (json.loads(x) for x in open(tmp_path / "feeds.jsonl")) if r["src"] == "clw"]) == len(msgs)

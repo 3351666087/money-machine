@@ -17,6 +17,7 @@ SOURCE = {"up_list_krw": "Upbit", "up_list_other": "Upbit", "up_list_tg": "Upbit
           "bn_list_spot_tg": "币安现货", "bn_list_perp_tg": "币安永续"}
 FEEDS = (("up_trade", "Upbit 公告轮询", 300, "crit"), ("clwtg", "频道每秒轮询", 300, "warn"))
 TGWEB_STALE_S = 180
+CLW_DOWN_S = 300        # the CryptoListing relay (optional: only while a key is set; its minute lines carry a state)
 
 
 def _rows(path: Path, tail_bytes: int | None = None) -> list[dict]:
@@ -50,7 +51,8 @@ def feeds(ann: Path, *, now: float) -> dict:
         k = r.get("key")
         if k:
             out[k] = {"age_s": now - float(r.get("minute") or 0) - 60, "polls": r.get("polls"), "err": r.get("err"),
-                      "r429": r.get("r429"), "rtt_p50": r.get("rtt_p50")}
+                      "r429": r.get("r429"), "rtt_p50": r.get("rtt_p50"),
+                      **{a: r[a] for a in ("state", "down_s", "tier", "expires_in_s") if a in r}}
     hb = [r for r in _rows(ann / "tgweb.jsonl", 16_000) if r.get("type") == "hb"]
     if hb:
         out["clwweb"] = {"age_s": now - float(hb[-1].get("t_ms") or 0) / 1000, "state": hb[-1].get("state"),
@@ -152,6 +154,14 @@ def problems(root: Path, ann: Path, *, now: float, since: float) -> list[tuple[s
             out.append((f"listing:feed:{key}", level, f"信号源「{name}」超过 {stale // 60} 分钟没有动静"))
         elif x.get("r429"):
             out.append((f"listing:429:{key}", "warn", f"信号源「{name}」被限流（429 {x['r429']} 次/分钟）"))
+    c = f.get("clw")
+    if c is not None:
+        if c.get("state") == "expired":
+            out.append(("listing:feed:clw:expired", "warn",
+                        "CryptoListing 接口推送的 key 已到期或被拒：上币跟随回到频道推送和每秒轮询"))
+        elif max(float(c.get("down_s") or 0), c["age_s"]) > CLW_DOWN_S:
+            down = max(float(c.get("down_s") or 0), c["age_s"])
+            out.append(("listing:feed:clw", "warn", f"CryptoListing 接口推送断开 {down / 60:.0f} 分钟（频道推送和每秒轮询照常）"))
     w = f.get("clwweb")
     if w is not None:
         if w.get("state") != "logged_in":

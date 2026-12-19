@@ -280,7 +280,16 @@ def _feed_marks(f: dict) -> list[tuple[str, str, bool]]:
         if key == "clwweb" and x.get("state") != "logged_in":
             return "已退出登录", False
         return ("正常", True) if x["age_s"] <= stale else (f"{x['age_s'] / 60:.0f} 分钟无动静", False)
-    return [("网页推送", *mark("clwweb", 180)), ("频道轮询", *mark("clwtg", 300)), ("Upbit 轮询", *mark("up_trade", 300))]
+    marks = [("网页推送", *mark("clwweb", 180)), ("频道轮询", *mark("clwtg", 300)), ("Upbit 轮询", *mark("up_trade", 300))]
+    c = f.get("clw")                                    # CryptoListing's API feed: shown while its key is valid
+    if c is not None and c.get("state") != "expired":
+        down = max(float(c.get("down_s") or 0), c["age_s"])
+        left = c.get("expires_in_s")
+        if c.get("state") == "connected" and down <= 180:
+            marks.insert(0, ("接口推送", "正常" + (f" · 剩 {left / 86400:.0f} 天" if left else ""), True))
+        else:
+            marks.insert(0, ("接口推送", f"断开 {down / 60:.0f} 分钟", False))
+    return marks
 
 
 def _listing_card(s, now: float) -> dict:

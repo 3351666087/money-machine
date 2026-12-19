@@ -18,11 +18,14 @@ Two sources, each inside Upbit's own limits:
               logged again with type "update".
   (up_all     category=all, off unless --all-s > 0)
 Third-party relays (keys in FEEDS_ENV, one per line: CLW_KEY=..., CLW_FAST_KEY=..., PK_KEY=...; each key is bound to this server's IPv4,
-so connections go out over IPv4). Every message is logged raw with its local receive time (OUT/feeds.jsonl); an Upbit
-listing becomes a 'seen' record like the polling ones (key clw / pk), with first_of_keys for whichever source reports
-the coin set first within 10 minutes:
-  clw   CryptoListing.ws (wss://jp.cryptolisting.ws, X-API-Key header; title, ticker, listingType, markets,
-        detectedTimestampUs, dispatchTimestampUs)
+so connections go out over IPv4). Every message is logged raw with its local receive time (OUT/feeds.jsonl); a listing
+the follower trades becomes a 'seen' record like the polling ones (key clw / pk), with first_of_keys for whichever
+source reports the coin set first within 10 minutes; a minute line per relay goes to polls.jsonl (state, seconds down,
+heartbeat latency, the key's tier and days left):
+  clw   CryptoListing.ws FreeDelayed key (wss://jp.cryptolisting.ws, X-API-Key header; title, ticker, publisher,
+        listingType, markets, detectedTimestampUs, dispatchTimestampUs; +240 ms after their detection; Upbit, Bithumb
+        and Binance listings through clw_parse, the same population as the channel's posts)
+  clwf  CryptoListing.ws SpeedTrial key (+1 ms, title and ticker redacted): raw timing only, never a 'seen' record
   pk    PKCryptolisting (wss://tokyo.pkcryptolisting.com, auth message; title, symbol - '***' on the free key -,
         category, detectedTime KST, url)
   clwtg CryptoListing's public Telegram channel @CLWfeed (no key), read from its web preview
@@ -66,6 +69,8 @@ LIST2 = "https://api-manager.upbit.com/api/v1/announcements"
 FEEDS_ENV = "/opt/money-machine/mslab/feeds.env"
 CLW_WS = "wss://jp.cryptolisting.ws"
 PK_WS = "wss://tokyo.pkcryptolisting.com"
+SILENCE_S = 65          # no frame for this long = a dead relay connection (CryptoListing: heartbeat every 30 s)
+KEY_RETRY_S = 1800      # a refused / expired relay key: one try every 30 min
 # listing kinds -> the exchange family whose notices count as one event (first_coinset): a Bithumb or Binance notice
 # about a coin never makes an Upbit listing of the same coin "not first" (the live follower enters only on first)
 FAMILY = {"up_list_krw": "upbit", "up_list_other": "upbit", "up_list_tg": "upbit", "bt_list_tg": "bithumb",
@@ -110,6 +115,50 @@ def other_listing(ex: str, typ: str, rest: str, text: str, coins: list[str]) -> 
             usdt = [unit_strip(c) for c in coins if f"{c}USDT" in title]
             return ("bn_list_perp_tg", usdt) if usdt else (None, [])
     return None, []
+
+
+def _named(c: str, title: str) -> bool:
+    return re.search(rf"(?<![A-Z0-9]){re.escape(c)}(?![A-Z0-9])", title) is not None
+
+
+def clw_parse(m: dict) -> tuple[str, list[str], dict] | None:
+    """A CryptoListing.ws message -> (title, coins, extra) for on_feed when it is a listing the follower trades, else
+    None: welcome, heartbeat, changelog, renewal_notice, error, test_announcement and types not known yet, delistings,
+    cautions, tags, airdrops, Robinhood, Binance 'Will Add' / Alpha / TradFi, and SpeedTrial's redacted announcements
+    (ticker ""). All of them stay in feeds.jsonl raw. The population is the channel's (other_listing), read from the
+    exchange's own title:
+      upbit   spot_listing                                 -> kind from the title in on_feed (its coins must equal
+                                                              the relay's ticker), else from markets: KRW ->
+                                                              up_list_krw, no KRW -> up_list_other, absent -> up_list_tg
+      bithumb spot_listing, unless the title names only a BTC market        -> bt_list_tg
+      binance spot_listing "Binance Will List ..."                          -> bn_list_spot_tg
+              futures_listing "Binance Futures Will Launch ..." (no TradFi) -> bn_list_perp_tg, USDT contracts only
+    Bithumb / Binance coins are kept only if the title names them."""
+    if not isinstance(m, dict) or m.get("type") != "announcement":
+        return None
+    pub, lt = str(m.get("publisher") or "").lower(), str(m.get("listingType") or "")
+    title = str(m.get("title") or "")
+    tickers = list(dict.fromkeys(t.strip().upper() for t in str(m.get("ticker") or "").split(",") if t.strip()))
+    if not title or not tickers:
+        return None
+    extra = {"listingType": lt, "detected_us": m.get("detectedTimestampUs"), "dispatch_us": m.get("dispatchTimestampUs"),
+             "abnormal": bool(m.get("abnormalDetectionLatency"))}
+    if pub == "upbit" and lt == "spot_listing":
+        mk = m.get("markets")
+        hint = "up_list_tg" if not mk else ("up_list_krw" if "KRW" in str(mk).split(",") else "up_list_other")
+        return title, tickers, {**extra, "kind_hint": hint, "markets": mk}
+    if pub == "bithumb" and lt == "spot_listing":
+        if re.search(r"BTC\s*마켓", title) and not re.search(r"원화|KRW", title):
+            return None
+        kind, coins = "bt_list_tg", [c for c in tickers if _named(c, title)]
+    elif pub == "binance" and lt == "spot_listing" and re.match(r"Binance Will List\b", title):
+        kind, coins = "bn_list_spot_tg", [c for c in tickers if _named(c, title)]
+    elif (pub == "binance" and lt == "futures_listing" and title.startswith("Binance Futures Will Launch")
+          and "TradFi" not in title):
+        kind, coins = "bn_list_perp_tg", list(dict.fromkeys(unit_strip(c) for c in tickers if f"{c}USDT" in title))
+    else:
+        return None
+    return (title, coins, {**extra, "kind_hint": kind}) if coins else None
 
 
 def new_stats() -> dict:
@@ -215,14 +264,20 @@ class Watch:
         k = classify("upbit", title) if title and "*" not in title and not other else None
         coins = [c.strip() for c in tickers if c and c.strip() and "*" not in c] or (k[2] if k else [])
         kind = k[0] if k else extra.get("kind_hint")
+        # the relay's own ticker list must name the coins of the exchange's title: if not, this record enters nothing
+        # (and claims no coin set: the polling record or the channel's post, which come later, still can)
+        mismatch = bool(k and k[2] and set(coins) != set(k[2]))
         m = re.search(r"[?&]id=(\d+)", extra.get("url") or "")
         nid = int(m.group(1)) if m else None
-        first = self.first_coinset(kind, coins, seen) if kind in LISTING else False
+        first = self.first_coinset(kind, coins, seen) if kind in LISTING and not mismatch else False
         if nid is not None and first:
             self.first_seen.setdefault(nid, seen)
         rid = nid if nid is not None else (f"{key}-{extra['post']}" if extra.get("post") else f"{key}{int(seen * 1000)}")
         rec = {"key": key, "id": rid, "title": title, "seen_ms": round(seen * 1000, 1),
                "first_of_keys": first, "kind": kind, "coins": coins, **{f"feed_{a}": b for a, b in extra.items()}}
+        if mismatch:
+            rec["coin_mismatch"] = sorted(set(k[2]))
+            log.warning("FEED %s: relay coins %s != title coins %s, no entry from this record", key, coins, k[2])
         if kind in LISTING and first:
             rec["okx"] = self.insts_for(coins)
         self.write("seen.jsonl", rec)
@@ -230,31 +285,92 @@ class Watch:
         if kind in LISTING and first and rec.get("okx"):
             await self.tickers_after(key, rid, rec["okx"])
 
-    async def relay(self, key: str, url: str, headers: dict, auth: dict | None, parse) -> None:
-        while True:
-            try:
-                async with websockets.connect(url, additional_headers=headers, family=socket.AF_INET, ping_interval=15,
-                                              max_size=2**22, open_timeout=10) as ws:
-                    if auth:
-                        await ws.send(json.dumps(auth))
-                    log.info("%s: connected to %s", key, url)
-                    async for raw in ws:
-                        seen = time.time()
-                        txt = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
-                        self.write("feeds.jsonl", {"src": key, "recv_ms": round(seen * 1000, 1), "raw": txt[:4000]})
-                        try:
-                            m = json.loads(txt)
-                        except ValueError:
-                            continue
-                        for msg in (m if isinstance(m, list) else [m]):
-                            if not isinstance(msg, dict) or "test" in str(msg.get("type", "")).lower():
-                                continue            # relays' test announcements: logged raw above, never an event
-                            got = parse(msg)
-                            if got:
-                                await self.on_feed(key, *got, seen)
-            except Exception as e:      # noqa: BLE001 - reconnect on anything
-                log.warning("%s: %s %s; reconnecting in 10 s", key, type(e).__name__, str(e)[:200])
-                await asyncio.sleep(10)
+    async def relay(self, key: str, url: str, headers: dict, auth: dict | None, parse, ping: float | None = 15) -> None:
+        """A WebSocket relay, reconnecting. Every message goes raw to feeds.jsonl with its receive time; parse(msg) ->
+        (title, coins, extra) or None decides what reaches on_feed (parse None: timing only, nothing reaches it).
+        A minute line in polls.jsonl: messages (polls), failed connections (err), state (connecting / connected /
+        retrying / limited / expired), seconds down, heartbeat latency as rtt_p50/p90 (our receive - the server's
+        stamp), the key's tier and seconds left (from welcome). SILENCE_S without a frame = a dead connection. A
+        refused key (HTTP 401 / 403, or a close with key_expired / key_invalidated): state expired, one try per
+        KEY_RETRY_S. Other failures: retry after 3 s, doubling to 120 s; back to 3 s after a connection that lasted
+        a minute."""
+        st = {"msgs": 0, "err": 0, "r429": 0, "lat": [], "state": "connecting", "down_since": time.time(),
+              "tier": None, "expires_at": None}
+
+        async def minutes() -> None:
+            while True:
+                await asyncio.sleep(60.05 - time.time() % 60)
+                now = time.time()
+                lat = sorted(st["lat"])
+                self.write("polls.jsonl", {
+                    "key": key, "minute": (int(now // 60) - 1) * 60, "polls": st["msgs"], "n304": 0, "err": st["err"],
+                    "r429": st["r429"], "rtt_p50": round(lat[len(lat) // 2], 1) if lat else None,
+                    "rtt_p90": round(lat[int(len(lat) * 0.9)], 1) if lat else None, "state": st["state"],
+                    "down_s": round(now - st["down_since"]) if st["down_since"] else 0, "tier": st["tier"],
+                    "expires_in_s": round(st["expires_at"] - now) if st["expires_at"] else None})
+                st.update(msgs=0, err=0, r429=0, lat=[])
+
+        flush = asyncio.create_task(minutes())
+        wait, since = 3.0, time.time()
+        try:
+            while True:
+                try:
+                    async with websockets.connect(url, additional_headers=headers, family=socket.AF_INET,
+                                                  ping_interval=ping, max_size=2**22, open_timeout=10) as ws:
+                        if auth:
+                            await ws.send(json.dumps(auth))
+                        log.info("%s: connected to %s", key, url)
+                        st.update(state="connected", down_since=None)
+                        since = time.time()
+                        while True:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=SILENCE_S)
+                            seen = time.time()
+                            st["msgs"] += 1
+                            txt = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+                            self.write("feeds.jsonl", {"src": key, "recv_ms": round(seen * 1000, 1), "raw": txt[:4000]})
+                            try:
+                                m = json.loads(txt)
+                            except ValueError:
+                                continue
+                            for msg in (m if isinstance(m, list) else [m]):
+                                if not isinstance(msg, dict):
+                                    continue
+                                typ = str(msg.get("type", ""))
+                                if typ == "heartbeat" and msg.get("timestampNs"):
+                                    st["lat"].append(seen * 1000 - float(msg["timestampNs"]) / 1e6)
+                                elif typ == "welcome":
+                                    exp = msg.get("expiresInSecs")
+                                    st.update(tier=msg.get("tier"), expires_at=seen + float(exp) if exp is not None else None)
+                                    log.info("%s: welcome, tier %s, key expires in %s", key, msg.get("tier"),
+                                             f"{float(exp) / 86400:.1f} days" if exp is not None else "never")
+                                elif typ == "renewal_notice":
+                                    log.warning("%s: %s", key, str(msg.get("title"))[:200])
+                                if parse is None or "test" in typ.lower():
+                                    continue        # timing-only relays; relays' test announcements are never events
+                                got = parse(msg)
+                                if got:
+                                    title, coins, extra = got
+                                    await self.on_feed(key, title, coins, seen, extra)
+                except Exception as e:      # noqa: BLE001 - reconnect on anything
+                    now = time.time()
+                    if st["down_since"] is None:
+                        st["down_since"] = now
+                    st["err"] += 1
+                    status = getattr(getattr(e, "response", None), "status_code", None)
+                    reason = str(getattr(getattr(e, "rcvd", None), "reason", "") or "")
+                    if status in (401, 403) or reason in ("key_expired", "key_invalidated"):
+                        st["state"], delay = "expired", KEY_RETRY_S
+                    elif status == 429:
+                        st["state"], delay = "limited", 120.0
+                        st["r429"] += 1
+                    else:
+                        wait = 3.0 if now - since > 60 else min(wait * 2, 120.0)
+                        st["state"], delay = "retrying", wait
+                    since = now
+                    log.warning("%s: %s %s; reconnecting in %.0f s", key, type(e).__name__, str(e)[:200], delay)
+                    await asyncio.sleep(delay)
+        finally:
+            flush.cancel()
 
     def on_update(self, key: str, n: dict, seen: float) -> None:
         la = n.get("listed_at")
@@ -536,18 +652,12 @@ async def amain(a: argparse.Namespace) -> None:
             k_, _, v = line.strip().partition("=")
             if k_ and v and not k_.startswith("#"):
                 keys[k_.strip()] = v.strip().strip('"').strip("'")
+    # CryptoListing: the server pings every 15 s and sends a heartbeat every 30 s; we send nothing (client messages
+    # are capped at 3 a minute), and SILENCE_S catches a dead connection
     if keys.get("CLW_KEY"):
-        def clw(m: dict):
-            if str(m.get("publisher", "")).lower() != "upbit":
-                return None
-            lt, mk = str(m.get("listingType", "")), str(m.get("markets", ""))
-            hint = ("up_list_krw" if "KRW" in mk else "up_list_other") if lt == "spot_listing" else lt or None
-            return (m.get("title") or "", str(m.get("ticker") or "").split(","),
-                    {"kind_hint": hint, "markets": mk, "listingType": lt, "detected_us": m.get("detectedTimestampUs"),
-                     "dispatch_us": m.get("dispatchTimestampUs"), "type": m.get("type")})
-        tasks.append(w.relay("clw", CLW_WS, {"X-API-Key": keys["CLW_KEY"]}, None, clw))
+        tasks.append(w.relay("clw", CLW_WS, {"X-API-Key": keys["CLW_KEY"]}, None, clw_parse, ping=None))
     if keys.get("CLW_FAST_KEY"):                    # SpeedTrial key: +1 ms but title/ticker redacted -> timing only
-        tasks.append(w.relay("clwf", CLW_WS, {"X-API-Key": keys["CLW_FAST_KEY"]}, None, clw))
+        tasks.append(w.relay("clwf", CLW_WS, {"X-API-Key": keys["CLW_FAST_KEY"]}, None, None, ping=None))
     if keys.get("PK_KEY"):
         def pk(m: dict):
             if str(m.get("exchange", "")).lower() != "upbit" or not m.get("title"):

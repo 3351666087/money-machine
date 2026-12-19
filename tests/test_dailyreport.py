@@ -212,3 +212,25 @@ def test_listing_card_names_the_sources_the_follower_runs_with(tmp_path):
     assert s["sources"] == ["Upbit", "Bithumb", "币安现货", "币安永续"]
     assert card["title"] == "上币跟随" and card["sub"].startswith("Upbit · Bithumb · 币安现货 · 币安永续")
     assert dict(card["lines"])["最近公告"].startswith("Bithumb GEN")
+
+
+def test_cryptolisting_relay_is_watched_while_its_key_is_valid(tmp_path):
+    """The relay's minute lines: connected -> the report shows it with the days left, no alert; down > 5 min -> a
+    warning and a red mark; expired -> one warning that the follower is back on the channel, and no mark."""
+    now = T0 / 1000
+    listing(tmp_path / "listing", now)
+
+    def with_clw(**kw):
+        feeds(tmp_path / "ann", now)
+        with open(tmp_path / "ann" / "polls.jsonl", "a") as f:
+            f.write(json.dumps({"key": "clw", "minute": now - 70, "polls": 2, "err": 0, "r429": 0, **kw}) + "\n")
+        got = {k: lvl for k, lvl, _ in LW.problems(tmp_path / "listing", tmp_path / "ann", now=now, since=now - 600)}
+        marks = R._feed_marks(LW.snapshot(tmp_path / "listing", tmp_path / "ann", now=now)["feeds"])
+        return got, [(n, t) for n, t, _ in marks if n == "接口推送"]
+
+    got, marks = with_clw(state="connected", down_s=0, tier="FreeDelayed", expires_in_s=29.6 * 86400)
+    assert "listing:feed:clw" not in got and marks == [("接口推送", "正常 · 剩 30 天")]
+    got, marks = with_clw(state="retrying", down_s=420)
+    assert got["listing:feed:clw"] == "warn" and marks == [("接口推送", "断开 7 分钟")]
+    got, marks = with_clw(state="expired", down_s=4000)
+    assert got["listing:feed:clw:expired"] == "warn" and "listing:feed:clw" not in got and marks == []

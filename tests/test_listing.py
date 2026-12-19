@@ -765,6 +765,22 @@ def test_watcher_polling_record_keeps_kind_and_coins_when_the_channel_was_first(
     asyncio.run(go())
 
 
+def test_gate_refuses_late_signals_by_source(tmp_path):
+    """Lateness limits from the decay history: 1.5 s after a relay's detection, 3 s after Upbit's stated second."""
+    from moneymachine.listing.engine import Follower
+    from moneymachine.listing.rules import Record
+    now = 1_797_668_183.0
+    f = Follower(make_cfg(tmp_path), mode="paper", public=FakePublic(), clock=lambda: now)
+
+    def gate(stated, detected):
+        return f._gate(Record("x", "k", "up_list_tg", ("GALA",), now * 1000, True, "", stated, detected), now)
+    assert gate(None, now * 1000 - 1300) is None                       # the push path: well inside
+    assert "1.80 s after the relay detected it (limit 1.5 s" in gate(None, now * 1000 - 1800)
+    assert gate(now * 1000 - 2500, None) is None                       # a fast poll of Upbit's own list
+    assert "4.50 s after Upbit's stated time (limit 3 s" in gate(now * 1000 - 4500, None)
+    assert gate(None, None) is None                                    # no timestamp: only the age gate applies
+
+
 def test_gate_refuses_a_signal_dated_in_the_future(tmp_path):
     """A mis-scaled seen_ms (ns instead of ms, found in the server's paper test) must not pass the age check."""
     from moneymachine.listing.engine import Follower

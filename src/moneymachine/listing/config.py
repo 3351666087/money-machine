@@ -34,7 +34,11 @@ class ListingConfig:
     max_events_day: int = 6
     daily_stop: float = 0.30
     max_signal_age_s: float = 10.0          # a record read this long after the watcher saw it is not traded
-    max_detect_delay_s: float = 30.0        # seen − Upbit's stated time (or the relay's detection time) above this: not traded
+    # Lateness limits (2026-12-19, research/2026-12-19_其他交易所上币跟随_探索.md): in the history the jump is mostly gone
+    # soon after the notice. Via the channel, E[log] at 3x was 11.6 one second after its detection, 1.2 at 1.5 s and
+    # negative from 2 s. From Upbit's stated second it was 4.2 at 3 s and −1.4 at 5 s.
+    max_relay_delay_s: float = 1.5          # seen − the relay's (channel's) detection time above this: not traded
+    max_stated_delay_s: float = 3.0         # seen − Upbit's stated publication second above this: not traded
     retry_window_s: float = 1.5             # an entry filled below half is topped up once if still within this of 'seen'
     balance_max_age_s: float = 60.0         # sizing reads the cached balance if it is at most this old, else reads it now
     paper_equity: float = 50.0              # dry run: starting equity (plus the paper ledger's realised PnL)
@@ -73,7 +77,8 @@ class ListingConfig:
             raise ValueError(f"daily_stop must be in (0, {MAX_DAILY_STOP}]")
         if self.margin_buffer < 0:
             raise ValueError("margin_buffer must be ≥ 0")
-        for k in ("max_signal_age_s", "max_detect_delay_s", "retry_window_s", "balance_max_age_s", "paper_equity"):
+        for k in ("max_signal_age_s", "max_relay_delay_s", "max_stated_delay_s", "retry_window_s", "balance_max_age_s",
+                  "paper_equity"):
             if getattr(self, k) <= 0:
                 raise ValueError(f"{k} must be > 0")
         if self.balance_max_age_s > 60:

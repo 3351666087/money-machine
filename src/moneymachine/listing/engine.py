@@ -8,8 +8,9 @@
    If a held perp's prices stop for STALE_PRICE_S, its last price comes from REST once a second.
 3. Signals. ann_watch's seen.jsonl is read every 10 ms. The first report of an Upbit listing (up_list_krw, or the
    Telegram channel's up_list_tg whose market is not known yet) naming tradable perps is an entry unless a gate says
-   no: STOP file, halted, read more than max_signal_age_s after the watcher saw it, seen more than max_detect_delay_s
-   after publication, the coin set or a perp traded in the last 24 h, the day's event cap, the daily stop.
+   no: STOP file, halted, read more than max_signal_age_s after the watcher saw it, seen more than max_relay_delay_s
+   after the relay's detection or max_stated_delay_s after Upbit's stated second (late entries lost money in the
+   history), the coin set or a perp traded in the last 24 h, the day's event cap, the daily stop.
 4. Entry. rules.size_event on E and availEq from the cached balance (≤ balance_max_age_s old, else read now, minus the
    margin of fills since that read); isolated leverage set first if not yet verified; one optimal_limit_ioc buy per perp,
    all perps at once; a fill below half is topped up once within retry_window_s of 'seen'. Then the backstop: a
@@ -386,8 +387,12 @@ class Follower:
         if age > self.cfg.max_signal_age_s:
             return f"read {age:.1f} s after the watcher saw it (limit {self.cfg.max_signal_age_s:g})"
         dd = r.detect_delay_s
-        if dd is not None and dd > self.cfg.max_detect_delay_s:
-            return f"seen {dd:.1f} s after publication (limit {self.cfg.max_detect_delay_s:g})"
+        if dd is not None:
+            relay = r.stated_ms is None
+            lim = self.cfg.max_relay_delay_s if relay else self.cfg.max_stated_delay_s
+            if dd > lim:
+                ref = "the relay detected it" if relay else "Upbit's stated time"
+                return f"seen {dd:.2f} s after {ref} (limit {lim:g} s: later entries lost money in the history)"
         if self.view.recent_coinset(r.coinset, now):
             return "this coin set was entered in the last 24 h"
         day = day_of(now * 1000)

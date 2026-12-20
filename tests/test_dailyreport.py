@@ -234,3 +234,27 @@ def test_cryptolisting_relay_is_watched_while_its_key_is_valid(tmp_path):
     assert got["listing:feed:clw"] == "warn" and marks == [("接口推送", "断开 7 分钟")]
     got, marks = with_clw(state="expired", down_s=4000)
     assert got["listing:feed:clw:expired"] == "warn" and "listing:feed:clw" not in got and marks == []
+
+
+def test_a_rate_limited_backup_source_is_reported_only_after_an_hour(tmp_path):
+    """Upbit's notice list answering 429 for ~30 min (seen 2026-12-19/20) is no message; an hour with no answered
+    request is one warning that says the faster sources carry on. A dead watcher (no lines) stays critical."""
+    now = T0 / 1000
+    listing(tmp_path / "listing", now)
+
+    def run(minutes_429):
+        feeds(tmp_path / "ann", now)
+        rows = []
+        for i in range(90, 0, -1):                     # 90 minute lines of up_trade, the last minutes_429 of them 429 only
+            blocked = i <= minutes_429
+            rows.append({"key": "up_trade", "minute": now - 60 * i - 60, "polls": 1 if blocked else 7, "err": 0,
+                         "r429": 1 if blocked else 0})
+        with open(tmp_path / "ann" / "polls.jsonl", "a") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+        return {k: (lvl, text) for k, lvl, text in LW.problems(tmp_path / "listing", tmp_path / "ann", now=now,
+                                                                since=now - 600)}
+
+    assert "listing:429:up_trade" not in run(30)
+    got = run(75)
+    assert got["listing:429:up_trade"][0] == "warn" and "这条只是备份" in got["listing:429:up_trade"][1]
+    assert "listing:feed:up_trade" not in got

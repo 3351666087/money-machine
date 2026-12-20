@@ -71,6 +71,7 @@ CLW_WS = "wss://jp.cryptolisting.ws"
 PK_WS = "wss://tokyo.pkcryptolisting.com"
 SILENCE_S = 65          # no frame for this long = a dead relay connection (CryptoListing: heartbeat every 30 s)
 KEY_RETRY_S = 1800      # a refused / expired relay key: one try every 30 min
+PAUSE_S = (120, 240, 480, 600)  # Upbit notice list after HTTP 429: silence before the 1st, 2nd, 3rd, later probes
 # listing kinds -> the exchange family whose notices count as one event (first_coinset): a Bithumb or Binance notice
 # about a coin never makes an Upbit listing of the same coin "not first" (the live follower enters only on first)
 FAMILY = {"up_list_krw": "upbit", "up_list_other": "upbit", "up_list_tg": "upbit", "bt_list_tg": "bithumb",
@@ -188,7 +189,7 @@ class Watch:
         self.write("polls.jsonl", {"key": key, "minute": minute * 60, "polls": st["polls"], "n304": st["n304"], "err": st["err"],
                                    "r429": st["r429"], "rtt_p50": round(rt[len(rt) // 2], 1) if rt else None,
                                    "rtt_p90": round(rt[int(len(rt) * 0.9)], 1) if rt else None, "cache": st["cache"],
-                                   "min_remaining_sec": st["min_sec"]})
+                                   "min_remaining_sec": st["min_sec"], **({"paused": st["paused"]} if st.get("paused") else {})})
 
     async def refresh_okx(self) -> None:
         if time.time() - self.okx_at < 3600:
@@ -384,11 +385,24 @@ class Watch:
         log.info("UPDATED %s %s %s %s", key, n["id"], la, n["title"][:50])
 
     async def poll(self, key: str, url: str, params: dict, period: float, offset: float = 0.0) -> None:
+        """Upbit's notice list every period s. HTTP 429: no request at all for PAUSE_S[n] (2, 4, 8, then 10 min
+        between probes) until one is answered; minute lines go on (polls 0, 'paused' = the polls skipped).
+        Measured 2026-12-19/20: Upbit blocks this IP now and then for ~30 min while our rate is unchanged (450 an hour,
+        ~92 % answered from Cloudflare's cache), and probing every 32 s did not shorten a block."""
         c = httpx.AsyncClient(timeout=5, headers={"Accept": "application/json"})
-        st, minute, slow_until, nxt = new_stats(), int(time.time() // 60), 0.0, time.time() + offset - period
+        st, minute, nxt = new_stats(), int(time.time() // 60), time.time() + offset - period
+        pause_until, strikes = 0.0, 0
         await asyncio.sleep(offset)
         while True:
-            nxt = max(nxt + period * (4 if time.time() < slow_until else 1), time.time())
+            nxt = max(nxt + period, time.time())
+            if time.time() < pause_until:
+                st["paused"] = st.get("paused", 0) + 1
+                m = int(time.time() // 60)
+                if m != minute:
+                    self.flush_stats(key, minute, st)
+                    st, minute = new_stats(), m
+                await asyncio.sleep(max(0.0, nxt - time.time()))
+                continue
             sent = time.time()
             try:
                 r = await c.get(url, params=params)
@@ -399,9 +413,14 @@ class Watch:
                 st["cache"][cs] = st["cache"].get(cs, 0) + 1
                 if r.status_code == 429:
                     st["r429"] += 1
-                    slow_until = time.time() + 600
-                    log.warning("%s: 429, slowing down for 10 min", key)
+                    pause = PAUSE_S[min(strikes, len(PAUSE_S) - 1)]
+                    strikes += 1
+                    pause_until = time.time() + pause
+                    log.warning("%s: 429, no requests for %.0f min", key, pause / 60)
                 elif r.status_code == 200:
+                    if strikes:
+                        log.info("%s: answered again after %d x 429", key, strikes)
+                    strikes = 0
                     ns = r.json()["data"]["notices"]
                     if key not in self.known:
                         self.known[key] = {n["id"] for n in ns}

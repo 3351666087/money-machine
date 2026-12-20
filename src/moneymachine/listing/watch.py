@@ -16,6 +16,10 @@ LISTING_KINDS = ("up_list_krw", "up_list_other", "up_list_tg", "bt_list_tg", "bn
 SOURCE = {"up_list_krw": "Upbit", "up_list_other": "Upbit", "up_list_tg": "Upbit", "bt_list_tg": "Bithumb",
           "bn_list_spot_tg": "币安现货", "bn_list_perp_tg": "币安永续"}
 FEEDS = (("up_trade", "Upbit 公告轮询", 300, "crit"), ("clwtg", "频道每秒轮询", 300, "warn"))
+# a source that is up but rate limited (HTTP 429) is a backup the follower does not wait for: worth a message only
+# when nothing has been answered for an hour (Upbit blocks the notice list now and then for ~30 min, 2026-12-19/20)
+BLOCKED_S = 3600
+BACKUP_NOTE = {"up_trade": "接口推送、网页推送和频道轮询照常，这条只是备份", "clwtg": "接口推送和网页推送照常"}
 TGWEB_STALE_S = 180
 CLW_DOWN_S = 300        # the CryptoListing relay (optional: only while a key is set; its minute lines carry a state)
 
@@ -47,12 +51,19 @@ def feeds(ann: Path, *, now: float) -> dict:
     last heartbeat; the last listing record."""
     ann = Path(ann)
     out: dict = {}
-    for r in _rows(ann / "polls.jsonl", 64_000):
+    rows = _rows(ann / "polls.jsonl", 200_000)                 # ~2 hours of minute lines from all sources
+    t0 = min((float(r.get("minute") or 0) for r in rows), default=now)
+    answered: dict = {}
+    for r in rows:
         k = r.get("key")
         if k:
             out[k] = {"age_s": now - float(r.get("minute") or 0) - 60, "polls": r.get("polls"), "err": r.get("err"),
                       "r429": r.get("r429"), "rtt_p50": r.get("rtt_p50"),
                       **{a: r[a] for a in ("state", "down_s", "tier", "expires_in_s") if a in r}}
+            if (r.get("polls") or 0) - (r.get("r429") or 0) - (r.get("err") or 0) > 0:
+                answered[k] = float(r.get("minute") or 0)
+    for k, x in out.items():                                   # seconds since a minute with an answered request
+        x["ok_age_s"] = now - answered.get(k, t0) - 60
     hb = [r for r in _rows(ann / "tgweb.jsonl", 16_000) if r.get("type") == "hb"]
     if hb:
         out["clwweb"] = {"age_s": now - float(hb[-1].get("t_ms") or 0) / 1000, "state": hb[-1].get("state"),
@@ -152,8 +163,9 @@ def problems(root: Path, ann: Path, *, now: float, since: float) -> list[tuple[s
         x = f.get(key)
         if x is None or x["age_s"] > stale:
             out.append((f"listing:feed:{key}", level, f"信号源「{name}」超过 {stale // 60} 分钟没有动静"))
-        elif x.get("r429"):
-            out.append((f"listing:429:{key}", "warn", f"信号源「{name}」被限流（429 {x['r429']} 次/分钟）"))
+        elif x.get("ok_age_s", 0) > BLOCKED_S:
+            out.append((f"listing:429:{key}", "warn", f"信号源「{name}」超过 {x['ok_age_s'] / 3600:.0f} 小时没有拿到回应"
+                        f"（被限流或出错），{BACKUP_NOTE.get(key, '其他信号源照常')}"))
     c = f.get("clw")
     if c is not None:
         if c.get("state") == "expired":

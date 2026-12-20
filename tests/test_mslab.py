@@ -577,3 +577,34 @@ def test_relay_hands_the_follower_real_listings_only(tmp_path):
     rec = parse_seen(rows[0])
     assert rec.detected_ms == (now_us - 250_000) / 1000 and rec.stated_ms is None and 0.2 < rec.detect_delay_s < 1.5
     assert len([r for r in (json.loads(x) for x in open(tmp_path / "feeds.jsonl")) if r["src"] == "clw"]) == len(msgs)
+
+
+def test_upbit_notice_list_goes_quiet_after_a_429_until_it_is_answered(tmp_path, monkeypatch):
+    """After HTTP 429 the poller sends nothing for PAUSE_S[0], then PAUSE_S[1] after a second 429, and goes back to
+    its period once a request is answered (Upbit's blocks last ~30 min whatever we do: probing them is noise)."""
+    import asyncio
+    import time
+    import httpx
+    from moneymachine.mslab import ann_watch as A
+
+    calls = []
+
+    def handler(request):
+        calls.append(time.time())
+        if len(calls) in (2, 3):
+            return httpx.Response(429)
+        return httpx.Response(200, json={"data": {"notices": []}}, headers={"cf-cache-status": "HIT"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(A.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(A, "PAUSE_S", (0.3, 0.6))
+
+    async def go():
+        w = A.Watch(str(tmp_path))
+        task = asyncio.create_task(w.poll("up_trade", "https://upbit.test/list", {}, 0.05))
+        await asyncio.sleep(1.6)
+        task.cancel()
+        await w.okx.aclose()
+    asyncio.run(go())
+    gaps = [b - a for a, b in zip(calls, calls[1:])]
+    assert 0.28 <= gaps[1] < 0.45 and 0.55 <= gaps[2] < 0.75 and len(gaps) > 6 and max(gaps[3:]) < 0.15

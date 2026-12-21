@@ -19,6 +19,7 @@ FEEDS = (("up_trade", "Upbit 公告轮询", 300, "crit"), ("clwtg", "频道每�
 # a source that is up but rate limited (HTTP 429) is a backup the follower does not wait for: worth a message only
 # when nothing has been answered for an hour (Upbit blocks the notice list now and then for ~30 min, 2026-12-19/20)
 BLOCKED_S = 3600
+OLD_MS = 3_600_000   # a notice record this long after its stated time is an old notice the list showed again (12-20)
 BACKUP_NOTE = {"up_trade": "接口推送、网页推送和频道轮询照常，这条只是备份", "clwtg": "接口推送和网页推送照常"}
 TGWEB_STALE_S = 180
 CLW_DOWN_S = 300        # the CryptoListing relay (optional: only while a key is set; its minute lines carry a state)
@@ -68,7 +69,8 @@ def feeds(ann: Path, *, now: float) -> dict:
     if hb:
         out["clwweb"] = {"age_s": now - float(hb[-1].get("t_ms") or 0) / 1000, "state": hb[-1].get("state"),
                          "posts": hb[-1].get("posts")}
-    seen = [r for r in _rows(ann / "seen.jsonl", 256_000) if r.get("kind") in LISTING_KINDS and r.get("seen_ms")]
+    seen = [r for r in _rows(ann / "seen.jsonl", 256_000) if r.get("kind") in LISTING_KINDS and r.get("seen_ms")
+            and float(r.get("seen_minus_stated_ms") or 0) <= OLD_MS]            # not an older page of Upbit's list
     if seen:
         s = seen[-1]
         out["last_listing"] = {"ts": float(s["seen_ms"]) / 1000, "coins": s.get("coins") or [], "kind": s.get("kind"),

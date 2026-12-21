@@ -48,6 +48,8 @@ import httpx
 log = logging.getLogger(__name__)
 DAY = 86_400_000
 MAX_PUSH_PER_DAY = 3        # immediate alerts a UTC day; anything beyond waits for the daily report
+PUSHPLUS_MAX = 18_000       # characters of HTML per PushPlus message: it took the 19,465-character daily report and
+                            # refused 19,590 ("发送内容过大，不能超过2万字", 2026-12-21; refused 12-20 and 12-21 too)
 DIGEST_MAX = 200            # lines kept for the next report if delivery keeps failing
 EVENT_LOOKBACK_MS = 10 * 60_000
 REAL_ROOT = Path("runs/real/t1c")            # the trend account's own folder (realtrade), relative to the app
@@ -334,9 +336,18 @@ def okx_line() -> str | None:
 
 
 # ── delivery ─────────────────────────────────────────────────────────────
+class Rejected(RuntimeError):
+    """The service answered but refused the message; ``code`` is its own result code."""
+
+    def __init__(self, code, text: str):
+        super().__init__(text)
+        self.code = code
+
+
 def _post(url: str, **kw) -> None:
     """POST and check the service's own result code: Feishu and PushPlus answer HTTP 200
-    even when they reject the message (bad token, wrong webhook), with code ≠ 0/200."""
+    even when they reject the message (bad token, wrong webhook), with code ≠ 0/200. PushPlus puts the reason in
+    ``data`` (999: "发送内容过大，不能超过2万字"); it is logged with long tokens masked."""
     r = httpx.post(url, timeout=10, **kw)
     r.raise_for_status()
     try:
@@ -345,7 +356,8 @@ def _post(url: str, **kw) -> None:
         return
     code = j.get("code", 0) if isinstance(j, dict) else 0
     if code not in (0, 200):
-        raise RuntimeError(f"rejected: code {code} {j.get('msg', '')}")
+        why = re.sub(r"[A-Za-z0-9_-]{20,}", "…", str(j.get("data") or ""))[:160]
+        raise Rejected(code, f"rejected: code {code} {j.get('msg', '')}" + (f" ({why})" if why else ""))
 
 
 def _email(title: str, text: str, html: str | None = None) -> None:
@@ -377,20 +389,47 @@ def _rich(title: str, text: str, html: str | None) -> str | None:
         return None
 
 
+def _push_html(title: str, text: str, rich: str | None) -> str | None:
+    """The HTML PushPlus gets, at most PUSHPLUS_MAX characters: the rich message without the e-mail preheader
+    (<!--pre-->) and with each optional part (<!--opt-->, the hourly equity bars) in its push form when it has one
+    (<!--push:...:push-->, hidden in e-mail); over the limit without the optional parts; then the text in the compact
+    frame; None = plain text."""
+    for cand in (rich, _rich(title, text, None) if rich else None):
+        if not cand:
+            continue
+        p = re.sub(r"<!--pre-->.*?<!--/pre-->", "", cand, flags=re.S)
+        p = re.sub(r"<!--opt-->.*?<!--/opt--><!--push:(.*?):push-->", r"<!--opt-->\1<!--/opt-->", p, flags=re.S)
+        if len(p) > PUSHPLUS_MAX:
+            p = re.sub(r"<!--opt-->.*?<!--/opt-->", "", p, flags=re.S)
+        if len(p) <= PUSHPLUS_MAX:
+            return p
+    return None
+
+
+def _pushplus(tok: str, title: str, text: str, push: str | None) -> None:
+    """HTML when there is some; if PushPlus refuses it (999, e.g. too long), the plain text once more."""
+    url = "https://www.pushplus.plus/send"
+    try:
+        _post(url, json={"token": tok, "title": title, "content": push or text, "template": "html" if push else "txt"})
+    except Rejected as e:
+        if not push or e.code != 999:
+            raise
+        log.warning("pushplus refused the HTML (%s); sending the plain text", e)
+        _post(url, json={"token": tok, "title": title, "content": text, "template": "txt"})
+
+
 def send(title: str, text: str, html: str | None = None) -> list[str] | None:
     """Channels that delivered: [] = every configured channel failed (run_once retries);
     None = nothing configured (journal only, nothing to retry). ``html`` (a fragment) goes to e-mail and PushPlus;
     without it they get the text in the same black-and-gold frame."""
     body = f"{title}\n{text}"
     rich = _rich(title, text, html)
-    push = re.sub(r"<!--pre-->.*?<!--/pre-->", "", rich, flags=re.S) if rich else None
+    push = _push_html(title, text, rich)
     channels = []
     if url := os.environ.get("MM_ALERT_FEISHU_WEBHOOK"):
         channels.append(("feishu", lambda u=url: _post(u, json={"msg_type": "text", "content": {"text": body}})))
     if tok := os.environ.get("MM_ALERT_PUSHPLUS_TOKEN"):
-        channels.append(("pushplus", lambda: _post("https://www.pushplus.plus/send",
-                                                   json={"token": tok, "title": title, "content": push or text,
-                                                         "template": "html" if push else "txt"})))
+        channels.append(("pushplus", lambda: _pushplus(tok, title, text, push)))
     if url := os.environ.get("MM_ALERT_WEBHOOK"):
         channels.append(("webhook", lambda u=url: _post(u, content=body.encode(), headers={
             "Title": title.encode("utf-8").decode("latin-1", "ignore")})))

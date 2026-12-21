@@ -36,7 +36,9 @@ heartbeat latency, the key's tier and days left):
         seconds) = +0.5..+1.8 s, against ~+4.5 s on average for one poll every 8 s.
 Listing records from all sources are deduplicated by coin set (any listing kind) within 10 minutes: the first source
 to report the coins gets first_of_keys and starts the recorder.
-Requests come from this one server; on HTTP 429 a source is polled 4x slower for 10 minutes.
+Requests come from this one server. On HTTP 429 the notice lists go quiet (2, 4, 8, then 10 min between probes,
+PAUSE_S); the market list and the channel are polled 4x slower for 10 minutes. A notice that shows up more than
+OLD_S after its stated time (an older page of the list) is logged as OLD, never as new.
 A notice / market change is 'seen' at the local receive time of the first response that shows it (what exists at
 start-up is known, not new). For one with an OKX USDT perp it immediately reads the OKX ticker (last, bid, ask): the
 prices a taker order sent at that moment would have met.
@@ -72,6 +74,7 @@ PK_WS = "wss://tokyo.pkcryptolisting.com"
 SILENCE_S = 65          # no frame for this long = a dead relay connection (CryptoListing: heartbeat every 30 s)
 KEY_RETRY_S = 1800      # a refused / expired relay key: one try every 30 min
 PAUSE_S = (120, 240, 480, 600)  # Upbit notice list after HTTP 429: silence before the 1st, 2nd, 3rd, later probes
+OLD_S = 1800            # a notice first seen this long after its stated time is an older page of the list, not new
 # listing kinds -> the exchange family whose notices count as one event (first_coinset): a Bithumb or Binance notice
 # about a coin never makes an Upbit listing of the same coin "not first" (the live follower enters only on first)
 FAMILY = {"up_list_krw": "upbit", "up_list_other": "upbit", "up_list_tg": "upbit", "bt_list_tg": "bithumb",
@@ -233,6 +236,20 @@ class Watch:
         if t is not None and seen - t < 600:
             return False
         self.coinsets[k] = seen
+        return True
+
+    def is_old(self, key: str, n: dict, seen: float) -> bool:
+        """A notice missing from the list at start whose stated time is more than OLD_S back is an older page of the
+        list, not a new notice: logged, never a 'seen' record. 2026-12-20 19:02:56 UTC one answer (Cloudflare
+        REVALIDATED) held ten trade notices from 11-19..11-27, which reached the follower as new (it skipped them as
+        late) and the daily report as the latest notice."""
+        try:
+            age = seen - dt.datetime.fromisoformat(n["first_listed_at"]).timestamp()
+        except (KeyError, TypeError, ValueError):
+            return False
+        if age <= OLD_S:
+            return False
+        log.info("OLD %s %s stated %.1f h before it showed up, not new: %s", key, n["id"], age / 3600, n["title"][:50])
         return True
 
     async def on_new(self, key: str, n: dict, seen: float, resp: httpx.Response, sent: float) -> None:
@@ -429,6 +446,8 @@ class Watch:
                         for n in ns:
                             if n["id"] not in self.known[key]:
                                 self.known[key].add(n["id"])
+                                if self.is_old(key, n, recv):
+                                    continue
                                 await self.on_new(key, n, recv, r, sent)
                     for n in ns:
                         self.on_update(key, n, recv)

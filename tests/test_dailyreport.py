@@ -258,3 +258,78 @@ def test_a_rate_limited_backup_source_is_reported_only_after_an_hour(tmp_path):
     got = run(75)
     assert got["listing:429:up_trade"][0] == "warn" and "这条只是备份" in got["listing:429:up_trade"][1]
     assert "listing:feed:up_trade" not in got
+
+
+def test_pushplus_gets_a_message_it_accepts(monkeypatch):
+    """PushPlus refuses long messages (999 "发送内容过大，不能超过2万字": it took the 19,465-character daily report of
+    2026-12-21 and refused 19,590). Over PUSHPLUS_MAX the push drops the optional equity bars, then falls back to the
+    text in the compact frame; a 999 anyway gets the plain text once more. E-mail always gets the whole report."""
+    import httpx
+
+    posts, mails, answers = [], [], []
+
+    def fake_post(url, timeout=10, **kw):
+        posts.append(kw["json"])
+        return httpx.Response(200, json=answers.pop(0) if answers else {"code": 200}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(monitor.httpx, "post", fake_post)
+    monkeypatch.setattr(monitor, "_email", lambda title, text, html=None: mails.append(html))
+    for k in ("MM_ALERT_FEISHU_WEBHOOK", "MM_ALERT_WEBHOOK"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("MM_ALERT_PUSHPLUS_TOKEN", "t")
+    monkeypatch.setenv("MM_ALERT_SMTP_USER", "me@example.com")
+    monkeypatch.setenv("MM_ALERT_SMTP_PASSWORD", "x")
+    monkeypatch.setattr(monitor, "PUSHPLUS_MAX", 1500)
+    bars = "<!--opt-->" + "b" * 600 + "<!--/opt-->"
+    frag = "<!--pre-->lede<!--/pre--><table>" + "r" * 1000 + bars + "</table>"
+    assert monitor.send("【刷钱机日报】", "plain", html=frag) == ["pushplus", "email"]
+    assert posts[-1]["content"] == "<table>" + "r" * 1000 + "</table>" and mails[-1] == frag
+    posts.clear()
+    monitor.send("【刷钱机日报】", "plain", html="<table>" + "r" * 1600 + bars + "</table>")
+    assert posts[-1]["template"] == "html" and "plain" in posts[-1]["content"] and "rrrr" not in posts[-1]["content"]
+    posts.clear()
+    posts.clear()
+    alt = "<table>r<!--opt-->EMAIL BARS<!--/opt--><!--push:PUSH BARS:push--></table>"
+    monitor.send("【刷钱机日报】", "plain", html=alt)                       # the push form of an optional part
+    assert posts[-1]["content"] == "<table>r<!--opt-->PUSH BARS<!--/opt--></table>" and mails[-1] == alt
+    posts.clear()
+    answers.append({"code": 999, "msg": "服务端验证错误", "data": "发送内容过大，不能超过2万字"})
+    assert monitor.send("【刷钱机日报】", "plain", html=frag) == ["pushplus", "email"]
+    assert [p["template"] for p in posts] == ["html", "txt"] and posts[-1]["content"] == "plain"
+
+
+def test_old_notices_and_skip_reasons_read_plainly(tmp_path):
+    """An old Upbit notice the list showed again (2026-12-20 19:02 UTC, stated 24 days earlier) is not the latest
+    notice, and the follower's English skip reasons show in a few Chinese words."""
+    assert R._skip_zh("seen 2044922.72 s after Upbit's stated time (limit 3 s: later entries lost money in the "
+                      "history)") == "旧公告重新出现（晚了 24 天）"
+    assert R._skip_zh("seen 1.73 s after the relay detected it (limit 1.5 s: later entries lost money in the "
+                      "history)") == "比推送晚 1.7 秒（上限 1.5 秒）"
+    assert R._skip_zh("no tradable perp") == "欧易没有能做的永续" and R._skip_zh(None) == ""
+    now = T0 / 1000
+    ann = tmp_path / "ann"
+    feeds(ann, now)
+    with open(ann / "seen.jsonl", "a") as f:
+        f.write(json.dumps({"key": "clw", "kind": "up_list_tg", "coins": ["NEWC"], "seen_ms": (now - 7200) * 1000}) + "\n")
+        f.write(json.dumps({"key": "up_trade", "kind": "up_list_krw", "coins": ["HAEDAL"], "seen_ms": (now - 3600) * 1000,
+                            "seen_minus_stated_ms": 2044922719}) + "\n")
+    assert LW.feeds(ann, now=now)["last_listing"]["coins"] == ["NEWC"]
+
+
+def test_pushplus_gets_compact_bars_and_email_the_table_bars(tmp_path):
+    """The hourly equity bars cost ~5,100 characters as e-mail table cells; PushPlus (a web page, 20,000 characters a
+    message) gets flex boxes instead, carried in an HTML comment that e-mail never shows."""
+    import sqlite3
+    root, now = perp_ledger(tmp_path)
+    with sqlite3.connect(root / "ledger.sqlite") as db:     # six hourly equity rows: enough for the bars
+        db.executemany("INSERT INTO equity (ts, equity, nav, usdt, detail) VALUES (?, ?, 1.0, ?, '{}')",
+                       [(now - 3600 * h, 47.0 + 0.1 * h, 47.0) for h in range(6, 0, -1)])
+    feeds(tmp_path / "ann", now)
+    listing(tmp_path / "listing", now)
+    title, text, html = R.build(**model_kw(tmp_path, now, root))
+    assert 'valign="bottom"' in html
+    alt = html.split("<!--push:")[1].split(":push-->")[0]
+    assert "--" not in alt and "display:flex;align-items:flex-end" in alt and "小时权益" in alt
+    push = monitor._push_html(title, text, html)
+    assert "display:flex;align-items:flex-end" in push and 'valign="bottom"' not in push and "<!--push:" not in push
+    assert len(push) < len(html) - 1500

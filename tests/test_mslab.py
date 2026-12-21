@@ -608,3 +608,44 @@ def test_upbit_notice_list_goes_quiet_after_a_429_until_it_is_answered(tmp_path,
     asyncio.run(go())
     gaps = [b - a for a, b in zip(calls, calls[1:])]
     assert 0.28 <= gaps[1] < 0.45 and 0.55 <= gaps[2] < 0.75 and len(gaps) > 6 and max(gaps[3:]) < 0.15
+
+
+def test_old_notices_upbit_shows_again_are_not_new(tmp_path, monkeypatch):
+    """2026-12-20 19:02 UTC one answer of Upbit's list held notices from 11-19..11-27. A notice missing at start whose
+    stated time is more than OLD_S back is logged as OLD and never written as a new notice; a fresh one still is."""
+    import asyncio
+    import datetime as dt
+    import json
+    import time
+    import httpx
+    from moneymachine.mslab import ann_watch as A
+
+    kst = dt.timezone(dt.timedelta(hours=9))
+    now = time.time()
+
+    def notice(i, t):
+        iso = dt.datetime.fromtimestamp(t, kst).isoformat()
+        return {"id": i, "title": f"공지 {i}", "category": "거래", "listed_at": iso, "first_listed_at": iso}
+
+    pages = [[notice(100, now - 3600)], [notice(100, now - 3600), notice(90, now - 24 * 86400)],
+             [notice(101, now), notice(100, now - 3600), notice(90, now - 24 * 86400)]]
+    calls = []
+
+    def handler(request):
+        page = pages[min(len(calls), len(pages) - 1)]
+        calls.append(1)
+        return httpx.Response(200, json={"data": {"notices": page}}, headers={"cf-cache-status": "HIT"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(A.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+
+    async def go():
+        w = A.Watch(str(tmp_path))
+        task = asyncio.create_task(w.poll("up_trade", "https://upbit.test/list", {}, 0.05))
+        await asyncio.sleep(0.4)
+        task.cancel()
+        await w.okx.aclose()
+    asyncio.run(go())
+    assert len(calls) >= 3
+    new = [json.loads(x) for x in open(tmp_path / "seen.jsonl") if '"stated_ms"' in x]
+    assert [r["id"] for r in new] == [101]

@@ -16,6 +16,7 @@ import calendar
 import html
 import json
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -183,19 +184,40 @@ def _mix(a: str, b: str, t: float) -> str:
     return "#" + "".join(f"{round(((x >> s) & 255) * (1 - t) + ((y >> s) & 255) * t):02X}" for s in (16, 8, 0))
 
 
+def _bar_heights(vals: list[float], height: int, min_span: float) -> list[tuple[int, str]]:
+    """(height px, colour) per hourly bar, dim to bright gold; the scale spans at least ``min_span`` of the level,
+    so a quiet day looks quiet."""
+    lo, hi = min(vals), max(vals)
+    span = max(hi - lo, min_span * sum(vals) / len(vals))
+    base = (hi + lo) / 2 - span / 2
+    n = len(vals)
+    return [(4 + round((v - base) / span * (height - 4)),
+             GOLD if i == n - 1 else _mix("#4A3E1C", "#B8962E", i / max(1, n - 2))) for i, v in enumerate(vals)]
+
+
+def _bars_push(vals: list[float], height: int = 46, min_span: float = 0.03) -> str:
+    """The same bars for PushPlus, a web page rather than e-mail: flex boxes, under half the characters (its limit is
+    20,000 characters a message). Rendered inside an HTML comment in the e-mail, so it never contains '--'."""
+    if len(vals) < 4:
+        return ""
+    cells = "".join(f'<i style="flex:1;height:{h}px;background:{col};border-radius:2px 2px 0 0;"></i>'
+                    for h, col in _bar_heights(vals, height, min_span))
+    out = (f'<div style="display:flex;align-items:flex-end;gap:2px;height:{height}px;">{cells}</div>'
+           f'<div style="display:flex;justify-content:space-between;font-size:10px;color:{FAINT};padding-top:7px;'
+           f'letter-spacing:1px;"><span>近 {len(vals)} 小时权益</span><span style="{NUM}">'
+           f'高 {max(vals):,.2f}　低 {min(vals):,.2f}</span></div>')
+    return "" if "--" in out else out
+
+
 def _bars(vals: list[float], height: int = 46, min_span: float = 0.03) -> str:
     """The equity curve as table cells (e-mail clients drop SVG and canvas): one bar per hour, dim to bright gold.
     The scale spans at least ``min_span`` of the level, so a quiet day looks quiet."""
     if len(vals) < 4:
         return ""
     lo, hi = min(vals), max(vals)
-    span = max(hi - lo, min_span * sum(vals) / len(vals))
-    base = (hi + lo) / 2 - span / 2
     n = len(vals)
     cells = []
-    for i, v in enumerate(vals):
-        h = 4 + round((v - base) / span * (height - 4))
-        col = GOLD if i == n - 1 else _mix("#4A3E1C", "#B8962E", i / max(1, n - 2))
+    for h, col in _bar_heights(vals, height, min_span):
         cells.append(f'<td valign="bottom" style="padding:0 1px;vertical-align:bottom;height:{height}px;">'
                      f'<div style="height:{h}px;line-height:{h}px;font-size:0;background:{col};border-radius:2px 2px 0 0;">'
                      f'&nbsp;</div></td>')
@@ -333,10 +355,33 @@ def _listing_card(s, now: float) -> dict:
         card["lines"].append(("最近公告", f"{ll.get('source', 'Upbit')} {'、'.join(ll['coins'][:4]) or '?'}"
                                           f"（{_when(ll['ts'], now)}）"))
     if s["skips_7d"]:
-        card["lines"].append(("7 天没跟", f"{s['skips_7d']} 次 · {str(s['last_skip'])[:36]}"))
+        card["lines"].append(("7 天没跟", f"{s['skips_7d']} 次 · 最近一次：{_skip_zh(s['last_skip'])}"))
     card["feeds"] = _feed_marks(s.get("feeds") or {})
     card["note"] = "每次 3× 权益 · 逐仓 10× · 回撤 3% 平仓 · 交易所 5% 兜底 · 最长 10 分钟 · 非韩元区即走"
     return card
+
+
+SKIP_ZH = (("no tradable perp", "欧易没有能做的永续"), ("this coin set was entered", "24 小时内跟过同一批币"),
+           ("events today already", "今天的次数用完了"), ("daily stop", "当日止损"), ("STOP file", "手动暂停中"),
+           ("halted", "已停止开仓"), ("sizing:", "仓位算不出来"), ("after the watcher saw it", "信号读得太晚"))
+
+
+def _skip_zh(reason) -> str:
+    """The follower's skip reason (English, from its ledger) in a few Chinese words."""
+    r = str(reason or "")
+    m = re.match(r"seen ([\d.]+) s after (the relay detected it|Upbit's stated time) \(limit ([\d.]+) s", r)
+    if m:
+        late = float(m.group(1))
+        if late >= DAY:
+            return f"旧公告重新出现（晚了 {late / DAY:.0f} 天）"
+        if late >= 3600:
+            return f"晚了 {late / 3600:.0f} 小时"
+        ref = "推送" if m.group(2).startswith("the relay") else "公告时间"
+        return f"比{ref}晚 {late:.1f} 秒（上限 {m.group(3)} 秒）"
+    for k, v in SKIP_ZH:
+        if k in r:
+            return v
+    return r[:36]
 
 
 def _lab_lines(m: dict) -> list[tuple[str, str]]:
@@ -511,6 +556,7 @@ def _hero(m: dict) -> str:
                        f'{_e(_move(x[0], x[1]))}</span><span style="color:{MUTED};">　{_e(label)}</span></div>'
                        for x, label in moves)
         chart = _bars(p.get("curve") or []) if _ok(p) and p else ""
+        chart_push = _bars_push(p.get("curve") or []) if chart else ""
         n_pos = len([x for x in a["positions"] if abs(float(x.get("pos") or 0)) > 0])
         body = (_table(f'<tr><td style="font-size:12px;color:{TEXT2};letter-spacing:2px;">账户总权益</td>'
                        f'<td align="right" style="font-size:10px;color:{FAINT};letter-spacing:2px;">OKX 主账户</td></tr>')
@@ -518,7 +564,8 @@ def _hero(m: dict) -> str:
                   f'color:{TEXT};letter-spacing:-1px;">{a["equity"]:,.2f}</span><span style="font-size:14px;color:{GOLD};'
                   f'font-weight:600;letter-spacing:2px;"> USDT</span></div>'
                 + rows
-                + (f'<div style="margin-top:20px;">{chart}</div>' if chart else "")
+                + (f'<!--opt--><div style="margin-top:20px;">{chart}</div><!--/opt-->' if chart else "")
+                + (f'<!--push:<div style="margin-top:20px;">{chart_push}</div>:push-->' if chart_push else "")
                 + f'<div style="font-size:11px;color:{FAINT};margin-top:14px;letter-spacing:1px;">'
                   f'持仓 {n_pos} 个 · 挂单 {a["orders"]} 个</div>')
     return _row(_table(f'<tr><td style="padding:22px 22px 20px;">{body}</td></tr>',

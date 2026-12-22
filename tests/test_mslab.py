@@ -649,3 +649,30 @@ def test_old_notices_upbit_shows_again_are_not_new(tmp_path, monkeypatch):
     assert len(calls) >= 3
     new = [json.loads(x) for x in open(tmp_path / "seen.jsonl") if '"stated_ms"' in x]
     assert [r["id"] for r in new] == [101]
+
+
+def test_bithumb_probe_times_new_notices_and_goes_quiet_when_refused(tmp_path, monkeypatch):
+    """Notices present at start are not new; a later one is timed against its stated KST second; HTTP 429 = silence."""
+    import datetime as dt
+    import json
+    import time
+    import httpx
+    from moneymachine.mslab import bithumb_probe as B
+
+    def row(i, t):
+        return {"pc_url": f"u{i}", "title": f"t{i}", "categories": ["거래지원추가"],
+                "published_at": dt.datetime.fromtimestamp(t, B.KST).strftime("%Y-%m-%d %H:%M:%S")}
+
+    now, calls = time.time(), []
+
+    def handler(request):
+        calls.append(time.time())
+        if len(calls) == 3:
+            return httpx.Response(429)
+        return httpx.Response(200, json=[row(1, now - 9e4)] if len(calls) == 1 else [row(2, now), row(1, now - 9e4)])
+
+    monkeypatch.setattr(B, "PAUSE_S", (0.3,))
+    tot = B.run(str(tmp_path), 0.7, httpx.Client(transport=httpx.MockTransport(handler)), period=0.05)
+    new = [json.loads(x) for x in open(tmp_path / "notices.jsonl")]
+    assert [n["url"] for n in new] == ["u2"] and -1 < new[0]["delay_ms"] < 2000
+    assert tot["refused"] == 1 and tot["new"] == 1 and tot["err"] == 0 and calls[3] - calls[2] >= 0.28

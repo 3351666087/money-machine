@@ -676,3 +676,72 @@ def test_bithumb_probe_times_new_notices_and_goes_quiet_when_refused(tmp_path, m
     new = [json.loads(x) for x in open(tmp_path / "notices.jsonl")]
     assert [n["url"] for n in new] == ["u2"] and -1 < new[0]["delay_ms"] < 2000
     assert tot["refused"] == 1 and tot["new"] == 1 and tot["err"] == 0 and calls[3] - calls[2] >= 0.28
+
+
+def test_an_odd_upbit_answer_costs_one_poll_not_the_watcher(tmp_path, monkeypatch):
+    """2026-12-23/24 the watcher died 7 times. An HTTP 200 with null data, null notices, a list, or a notice without a
+    title is noted in anomalies.jsonl; the poller goes on, reads the good notice of the same page, and reads the bad
+    one again once it is complete."""
+    import asyncio
+    import datetime as dt
+    import json
+    import time
+    import httpx
+    from moneymachine.mslab import ann_watch as A
+
+    iso = dt.datetime.fromtimestamp(time.time(), dt.timezone(dt.timedelta(hours=9))).isoformat()
+
+    def notice(i, title):
+        return {"id": i, "title": title, "category": "거래", "listed_at": iso, "first_listed_at": iso}
+
+    ok = {"data": {"notices": [notice(1, "공지 1")]}}
+    pages = [ok, {"success": False, "data": None}, {"data": {"notices": None}}, [],
+             {"data": {"notices": [notice(3, None), notice(2, "공지 2"), notice(1, "공지 1")]}},
+             {"data": {"notices": [notice(3, "공지 3"), notice(2, "공지 2"), notice(1, "공지 1")]}}]
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(200, json=pages[min(len(calls), len(pages)) - 1])
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(A.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+
+    async def go():
+        w = A.Watch(str(tmp_path))
+        task = asyncio.create_task(w.poll("up_trade", "https://upbit.test/list", {}, 0.03))
+        await asyncio.sleep(0.5)
+        assert not task.done()
+        task.cancel()
+        await w.okx.aclose()
+    asyncio.run(go())
+    new = [json.loads(x)["id"] for x in open(tmp_path / "seen.jsonl") if '"stated_ms"' in x]
+    odd = [json.loads(x) for x in open(tmp_path / "anomalies.jsonl")]
+    assert new == [2, 3] and len(calls) > len(pages)
+    assert len(odd) == 4 and all(o["key"] == "up_trade" and o["status"] == 200 for o in odd) and '"data":null' in odd[0]["body"].replace(" ", "")
+
+
+def test_a_failing_source_is_restarted_alone(tmp_path):
+    import asyncio
+    import json
+    from moneymachine.mslab import ann_watch as A
+    n = {"bad": 0, "good": 0}
+
+    async def bad():
+        n["bad"] += 1
+        raise RuntimeError("boom")
+
+    async def good():
+        while True:
+            n["good"] += 1
+            await asyncio.sleep(0.05)
+
+    async def go():
+        w = A.Watch(str(tmp_path))
+        t = asyncio.gather(w.keep("bad", bad), w.keep("good", good))
+        await asyncio.sleep(1.3)
+        t.cancel()
+        await w.okx.aclose()
+    asyncio.run(go())
+    assert n["bad"] == 2 and n["good"] > 15
+    assert [json.loads(x)["error"] for x in open(tmp_path / "anomalies.jsonl")] == ["RuntimeError: boom"]

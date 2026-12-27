@@ -132,6 +132,22 @@ def test_listing_watch_problems(tmp_path):
     assert LW.problems(tmp_path / "nothing", tmp_path / "ann", now=now, since=0) == []   # not installed: silent
 
 
+def test_listing_watch_reports_watcher_restarts_and_odd_answers(tmp_path):
+    now = T0 / 1000
+    feeds(tmp_path / "ann", now)
+    listing(tmp_path / "listing", now)
+    p = tmp_path / "ann" / "anomalies.jsonl"
+    old = [{"t": now - 2 * 86400, "key": "start"}] * 5
+    rows = old + [{"t": now - 60 * i, "key": "start"} for i in (30, 20)] + [{"t": now - 50, "key": "up_trade", "error": "TypeError: x"}] * 4
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    get = lambda: {k: m for k, _, m in LW.problems(tmp_path / "listing", tmp_path / "ann", now=now, since=now - 600)}
+    assert get() == {}                                      # two starts and four odd answers in 24 h: nothing to say
+    with open(p, "a") as f:
+        f.write(json.dumps({"t": now - 40, "key": "start"}) + "\n" + json.dumps({"t": now - 30, "key": "clw", "error": "KeyError: y"}) + "\n")
+    got = get()
+    assert "启动了 3 次" in got["listing:watcher:restarts"] and "5 次异常内容" in got["listing:watcher:odd"] and "KeyError: y" in got["listing:watcher:odd"]
+
+
 def test_live_checks_watch_the_live_units_only(tmp_path):
     now = T0 / 1000
     feeds(tmp_path / "ann", now)

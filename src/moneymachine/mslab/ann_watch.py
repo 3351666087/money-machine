@@ -57,9 +57,9 @@ import logging
 import os
 import html
 import re
-import time
-
 import socket
+import time
+import traceback
 
 import httpx
 import websockets
@@ -181,11 +181,40 @@ class Watch:
         self.okx_at = 0.0
         self.caution_ok: dict[str, dict] = {}
         self.caution_pending: dict[str, tuple] = {}
+        self.anomaly_at: dict[tuple, float] = {}
         self.okx = httpx.AsyncClient(base_url=OKX, timeout=5)
 
     def write(self, name: str, rec: dict) -> None:
         with open(os.path.join(self.out, name), "a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def anomaly(self, key: str, e: Exception, resp: httpx.Response | None = None) -> None:
+        """An answer the code did not expect: logged with its first 600 characters to anomalies.jsonl (the journal keeps
+        only ~3 days), at most once a minute per source and error; the caller goes on with its next request.
+        2026-12-23/24 the watcher died 7 times, 16-65 s blind each time, within a minute of Upbit publishing or editing
+        a notice; the traces were gone from the journal. An HTTP 200 with "data": null did kill it (reproduced)."""
+        k, now = (key, type(e).__name__, str(e)[:80]), time.time()
+        if now - self.anomaly_at.get(k, 0.0) < 60:
+            return
+        self.anomaly_at[k] = now
+        self.write("anomalies.jsonl", {
+            "t": round(now, 3), "key": key, "error": f"{type(e).__name__}: {e}"[:300],
+            "status": resp.status_code if resp is not None else None,
+            "cf_cache": resp.headers.get("cf-cache-status") if resp is not None else None,
+            "body": resp.text[:600] if resp is not None else None,
+            "where": [f"{f.name}:{f.lineno}" for f in traceback.extract_tb(e.__traceback__)][-4:]})
+        log.warning("%s: unexpected answer, %s: %s", key, type(e).__name__, str(e)[:200])
+
+    async def keep(self, name: str, start) -> None:
+        """Run a source for ever: if it fails in a way its own loop does not handle, note it and start it again, so one
+        source never takes the others down."""
+        while True:
+            try:
+                await start()
+                return
+            except Exception as e:      # noqa: BLE001 - noted, then restarted
+                self.anomaly(name, e)
+                await asyncio.sleep(1.0)
 
     def flush_stats(self, key: str, minute: int, st: dict) -> None:
         rt = sorted(st["rtt"])
@@ -204,7 +233,7 @@ class Watch:
             self.okx_perps = {x["instId"] for x in r.json()["data"]
                               if x["instId"].endswith("-USDT-SWAP") and str(x.get("instCategory", "1")) == "1"}
             self.okx_at = time.time()
-        except (httpx.HTTPError, ValueError, KeyError) as e:
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
             log.warning("okx instruments: %s", e)
 
     async def ticker(self, inst: str) -> dict:
@@ -213,7 +242,7 @@ class Watch:
             d = (await self.okx.get("/api/v5/market/ticker", params={"instId": inst})).json()["data"][0]
             return {"inst": inst, "sent_ms": round(t0 * 1000, 1), "recv_ms": round(time.time() * 1000, 1),
                     "last": d["last"], "bid": d["bidPx"], "ask": d["askPx"], "okx_ts": int(d["ts"])}
-        except (httpx.HTTPError, ValueError, KeyError, IndexError) as e:
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
             return {"inst": inst, "error": str(e)}
 
     def insts_for(self, coins: list[str]) -> list[str]:
@@ -420,7 +449,7 @@ class Watch:
                     st, minute = new_stats(), m
                 await asyncio.sleep(max(0.0, nxt - time.time()))
                 continue
-            sent = time.time()
+            sent, r = time.time(), None
             try:
                 r = await c.get(url, params=params)
                 recv = time.time()
@@ -446,16 +475,25 @@ class Watch:
                         for n in ns:
                             if n["id"] not in self.known[key]:
                                 self.known[key].add(n["id"])
-                                if self.is_old(key, n, recv):
-                                    continue
-                                await self.on_new(key, n, recv, r, sent)
+                                try:
+                                    if self.is_old(key, n, recv):
+                                        continue
+                                    await self.on_new(key, n, recv, r, sent)
+                                except Exception as e:      # noqa: BLE001
+                                    self.known[key].discard(n["id"])    # incomplete now: read again on the next poll
+                                    st["err"] += 1
+                                    self.anomaly(key, e, r)
                     for n in ns:
-                        self.on_update(key, n, recv)
+                        if n.get("title"):
+                            self.on_update(key, n, recv)
                 else:
                     st["err"] += 1
-            except (httpx.HTTPError, ValueError, KeyError) as e:
+            except httpx.HTTPError as e:
                 st["err"] += 1
-                log.warning("%s: %s", key, e)
+                log.warning("%s: %s %s", key, type(e).__name__, e)
+            except Exception as e:      # noqa: BLE001 - an odd answer costs one poll, not the watcher
+                st["err"] += 1
+                self.anomaly(key, e, r)
             m = int(time.time() // 60)
             if m != minute:
                 self.flush_stats(key, minute, st)
@@ -491,9 +529,12 @@ class Watch:
                     log.warning("%s: 429, slowing down for 10 min", key)
                 else:
                     st["err"] += 1
-            except (httpx.HTTPError, ValueError) as e:
+            except httpx.HTTPError as e:
                 st["err"] += 1
-                log.warning("%s: %s", key, e)
+                log.warning("%s: %s %s", key, type(e).__name__, e)
+            except Exception as e:      # noqa: BLE001
+                st["err"] += 1
+                self.anomaly(key, e)
             m = int(time.time() // 60)
             if m != minute:
                 self.flush_stats(key, minute, st)
@@ -572,8 +613,11 @@ class Watch:
                         pid = int(r.get("mid")) % 2**32
                     except (TypeError, ValueError):
                         pid = r.get("mid")
-                await self.on_tg_text(key, channel, pid, str(r.get("text") or ""), r.get("date"), recv,
-                                      {"tail_lag_ms": round(time.time() * 1000 - recv * 1000, 1), "web_mid": r.get("mid")})
+                try:
+                    await self.on_tg_text(key, channel, pid, str(r.get("text") or ""), r.get("date"), recv,
+                                          {"tail_lag_ms": round(time.time() * 1000 - recv * 1000, 1), "web_mid": r.get("mid")})
+                except Exception as e:      # noqa: BLE001 - one odd post never stops the push
+                    self.anomaly(key, e)
 
     async def poll_markets(self, period: float) -> None:
         key = "up_markets"
@@ -582,7 +626,7 @@ class Watch:
         st, minute, slow_until, nxt = new_stats(), int(time.time() // 60), 0.0, time.time()
         while True:
             nxt = max(nxt + period * (4 if time.time() < slow_until else 1), time.time())
-            sent = time.time()
+            sent, r = time.time(), None
             try:
                 r = await c.get(MARKETS, params={"isDetails": "true"}, headers={"If-None-Match": etag} if etag else {})
                 recv = time.time()
@@ -610,9 +654,12 @@ class Watch:
                     st["err"] += 1
                 if sec is not None and sec <= 2:
                     nxt = max(nxt, time.time() + 1.0)
-            except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+            except httpx.HTTPError as e:
                 st["err"] += 1
-                log.warning("%s: %s", key, e)
+                log.warning("%s: %s %s", key, type(e).__name__, e)
+            except Exception as e:      # noqa: BLE001
+                st["err"] += 1
+                self.anomaly(key, e, r)
             m = int(time.time() // 60)
             if m != minute:
                 self.flush_stats(key, minute, st)
@@ -671,19 +718,21 @@ async def okx_loop(w: Watch) -> None:
 
 async def amain(a: argparse.Namespace) -> None:
     w = Watch(a.out)
+    w.write("anomalies.jsonl", {"t": round(time.time(), 3), "key": "start"})      # the monitor counts the restarts
     await w.refresh_okx()
     log.info("watching Upbit: market list every %.2f s, trade notices every %.2f s, all notices every %s s; %d OKX perps",
              a.markets_s, a.trade_s, a.all_s or "-", len(w.okx_perps))
     trade = {"os": "web", "page": 1, "per_page": 20, "category": "trade"}
-    tasks = [okx_loop(w), w.poll_markets(a.markets_s), w.poll("up_trade", LIST, trade, a.trade_s)]
+    tasks = [w.keep("okx_loop", lambda: okx_loop(w)), w.keep("up_markets", lambda: w.poll_markets(a.markets_s)),
+             w.keep("up_trade", lambda: w.poll("up_trade", LIST, trade, a.trade_s))]
     if a.trade2_s > 0:
-        tasks.append(w.poll("up_trade2", LIST2, trade, a.trade2_s, offset=a.trade2_s / 2))
+        tasks.append(w.keep("up_trade2", lambda: w.poll("up_trade2", LIST2, trade, a.trade2_s, offset=a.trade2_s / 2)))
     if a.all_s > 0:
-        tasks.append(w.poll("up_all", LIST, {**trade, "category": "all"}, a.all_s))
+        tasks.append(w.keep("up_all", lambda: w.poll("up_all", LIST, {**trade, "category": "all"}, a.all_s)))
     if a.tg_s > 0:
-        tasks.append(w.poll_tg("clwtg", "CLWfeed", a.tg_s))
+        tasks.append(w.keep("clwtg", lambda: w.poll_tg("clwtg", "CLWfeed", a.tg_s)))
     if a.tgweb:
-        tasks.append(w.tail_tgweb("clwweb", "CLWfeed", a.tgweb))
+        tasks.append(w.keep("clwweb", lambda: w.tail_tgweb("clwweb", "CLWfeed", a.tgweb)))
     keys = {}
     if os.path.exists(a.feeds_env):
         for line in open(a.feeds_env):
@@ -693,9 +742,9 @@ async def amain(a: argparse.Namespace) -> None:
     # CryptoListing: the server pings every 15 s and sends a heartbeat every 30 s; we send nothing (client messages
     # are capped at 3 a minute), and SILENCE_S catches a dead connection
     if keys.get("CLW_KEY"):
-        tasks.append(w.relay("clw", CLW_WS, {"X-API-Key": keys["CLW_KEY"]}, None, clw_parse, ping=None))
+        tasks.append(w.keep("clw", lambda: w.relay("clw", CLW_WS, {"X-API-Key": keys["CLW_KEY"]}, None, clw_parse, ping=None)))
     if keys.get("CLW_FAST_KEY"):                    # SpeedTrial key: +1 ms but title/ticker redacted -> timing only
-        tasks.append(w.relay("clwf", CLW_WS, {"X-API-Key": keys["CLW_FAST_KEY"]}, None, None, ping=None))
+        tasks.append(w.keep("clwf", lambda: w.relay("clwf", CLW_WS, {"X-API-Key": keys["CLW_FAST_KEY"]}, None, None, ping=None)))
     if keys.get("PK_KEY"):
         def pk(m: dict):
             if str(m.get("exchange", "")).lower() != "upbit" or not m.get("title"):
@@ -703,7 +752,7 @@ async def amain(a: argparse.Namespace) -> None:
             return (m.get("title") or "", [str(m.get("symbol") or "")],
                     {"kind_hint": None, "category": m.get("category"), "detected": m.get("detectedTime"), "url": m.get("url"),
                      "type": m.get("type")})
-        tasks.append(w.relay("pk", PK_WS, {}, {"type": "auth", "key": keys["PK_KEY"], "exchange": "Upbit"}, pk))
+        tasks.append(w.keep("pk", lambda: w.relay("pk", PK_WS, {}, {"type": "auth", "key": keys["PK_KEY"], "exchange": "Upbit"}, pk)))
     log.info("relays: %s", [k_ for k_ in ("CLW_KEY", "CLW_FAST_KEY", "PK_KEY") if keys.get(k_)] or "none (no keys in %s)" % a.feeds_env)
     await asyncio.gather(*tasks)
 

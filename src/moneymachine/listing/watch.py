@@ -22,6 +22,7 @@ BLOCKED_S = 3600
 OLD_MS = 3_600_000   # a notice record this long after its stated time is an old notice the list showed again (12-20)
 BACKUP_NOTE = {"up_trade": "接口推送、网页推送和频道轮询照常，这条只是备份", "clwtg": "接口推送和网页推送照常"}
 TGWEB_STALE_S = 180
+STARTS_DAY, ODD_DAY = 3, 5      # watcher starts / unexpected answers in 24 h worth a line in the daily report
 CLW_DOWN_S = 300        # the CryptoListing relay (optional: only while a key is set; its minute lines carry a state)
 
 
@@ -160,6 +161,14 @@ def problems(root: Path, ann: Path, *, now: float, since: float) -> list[tuple[s
                         f"上币跟随：{e.get('title')}：{str(e.get('text', ''))[:200]}"))
         elif kind == "daily_stop":
             out.append(("listing:daily_stop", "warn", "上币跟随触发当日止损：今天不再开新仓"))
+    odd = [r for r in _rows(Path(ann) / "anomalies.jsonl", 256_000) if float(r.get("t") or 0) >= now - DAY]
+    starts = sum(r.get("key") == "start" for r in odd)
+    if starts >= STARTS_DAY:
+        out.append(("listing:watcher:restarts", "warn", f"公告监听程序 24 小时内启动了 {starts} 次（每次约有 15 秒看不到公告）"))
+    if len(odd) - starts >= ODD_DAY:
+        last = [r for r in odd if r.get("key") != "start"][-1]
+        out.append(("listing:watcher:odd", "warn", f"公告监听程序 24 小时内收到 {len(odd) - starts} 次异常内容（已跳过，监听没停）："
+                    f"{last.get('key')} {str(last.get('error', ''))[:100]}"))
     f = s["feeds"]
     for key, name, stale, level in FEEDS:
         x = f.get(key)
